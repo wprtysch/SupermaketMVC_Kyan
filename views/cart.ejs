@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Shopping Cart</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+  <style>
+    body { background-color: #f8f9fa; }
+    .page-header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 40px 0; margin-bottom: 40px; }
+    .cart-item { border-bottom: 1px solid #dee2e6; padding: 18px 0; }
+    .cart-item:first-child { padding-top: 0; }
+    .cart-summary { background: white; padding: 24px; border-radius: 10px; box-shadow: 0 6px 18px rgba(0,0,0,0.05); }
+    .summary-row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #eee; }
+    .summary-row.total { font-size: 1.2rem; font-weight: 700; color: #28a745; border: none; padding: 16px 0; }
+    .product-image { width:100px; height:100px; object-fit:cover; border-radius:8px; }
+    .btn-cart-update { padding: 6px 10px; margin-left:8px; }
+    .btn-cart-remove { padding: 6px 10px; }
+    .cart-item .meta { font-size: 0.95rem; color: #6c757d; }
+    .cart-actions { margin-top:8px; display:flex; gap:8px; justify-content:flex-end; align-items:center; }
+  </style>
+</head>
+<body>
+<%- include('partials/navbar') %>
+
+<div class="page-header">
+  <div class="container">
+    <h1><i class="fas fa-shopping-cart"></i> Shopping Cart</h1>
+  </div>
+</div>
+
+<!-- Remove confirmation modal -->
+<div class="modal fade" id="confirmRemoveModal" tabindex="-1" aria-labelledby="confirmRemoveLabel" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="confirmRemoveLabel">Confirm Removal</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        Are you sure you want to remove <strong id="remove-item-name"></strong> from your cart?
+        <input type="hidden" id="remove-item-id" value="">
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" id="confirmRemoveBtn" class="btn btn-danger">Remove</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Scripts: Bootstrap bundle and cart AJAX handlers -->
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  // Helper to format number to 2 decimals
+  function fmt(n) { return Number(n).toFixed(2); }
+
+  // Update totals in the summary
+  function updateTotals(totals) {
+    if (!totals) return;
+    document.getElementById('cart-subtotal').textContent = fmt(totals.subtotal);
+    document.getElementById('cart-tax').textContent = fmt(totals.tax);
+    document.getElementById('cart-total').textContent = fmt(totals.total);
+    const countEl = document.getElementById('cart-count');
+    if (countEl && typeof totals.cartCount !== 'undefined') countEl.textContent = totals.cartCount;
+  }
+
+  // Attach AJAX submit for update forms
+  document.querySelectorAll('.js-cart-update-form').forEach(form => {
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn) { btn.disabled = true; btn.classList.add('disabled'); }
+      const fd = new FormData(form);
+      console.log('Sending AJAX update', Array.from(fd.entries()));
+      fetch('/cart/update', {
+        method: 'POST',
+        body: new URLSearchParams(fd),
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+      }).then(r => r.json()).then(data => {
+        console.log('Update response', data);
+        if (btn) { btn.disabled = false; btn.classList.remove('disabled'); }
+        if (data && data.success) {
+          const id = form.querySelector('input[name="id"]').value;
+          // Update quantity badge
+          const qtyEl = document.getElementById('item-qty-' + id);
+          if (qtyEl) qtyEl.textContent = 'x ' + data.quantity;
+          // Update item total (use data attributes to compute price)
+          const itemDiv = document.getElementById('cart-item-' + id);
+          if (itemDiv) {
+            const price = parseFloat(itemDiv.getAttribute('data-price')) || 0;
+            const totalEl = document.getElementById('item-total-' + id);
+            if (totalEl) totalEl.textContent = '$' + fmt(price * data.quantity);
+          }
+          updateTotals(Object.assign({}, data.totals, { cartCount: data.cartCount }));
+        } else {
+          alert('Could not update item. Please try again.');
+        }
+      }).catch(err => {
+        console.error('Update error', err);
+        if (btn) { btn.disabled = false; btn.classList.remove('disabled'); }
+        alert('Server error while updating item');
+      });
+    });
+  });
+
+  // Remove modal logic
+  let removeModal = new bootstrap.Modal(document.getElementById('confirmRemoveModal'));
+  let currentRemoveId = null;
+
+  document.querySelectorAll('.btn-cart-remove').forEach(btn => {
+    btn.addEventListener('click', function (e) {
+      const id = btn.getAttribute('data-id');
+      const name = btn.getAttribute('data-name');
+      currentRemoveId = id;
+      document.getElementById('remove-item-name').textContent = name;
+      document.getElementById('remove-item-id').value = id;
+      removeModal.show();
+    });
+  });
+
+  document.getElementById('confirmRemoveBtn').addEventListener('click', function () {
+    const id = document.getElementById('remove-item-id').value || currentRemoveId;
+    if (!id) return;
+    fetch('/cart/remove', {
+      method: 'POST',
+      body: new URLSearchParams({ id }),
+      headers: { 'X-Requested-With': 'XMLHttpRequest' }
+    }).then(r => r.json()).then(data => {
+      if (data && data.success) {
+        // remove DOM node
+        const node = document.getElementById('cart-item-' + id);
+        if (node) node.remove();
+        updateTotals(Object.assign({}, data.totals, { cartCount: data.cartCount }));
+        removeModal.hide();
+      }
+    }).catch(err => console.error('Remove error', err));
+  });
+});
+</script>
+
+<div class="container pb-5">
+  <% if (typeof messages !== 'undefined') { %>
+    <% if (messages.error && messages.error.length) { %>
+      <div class="container mt-3">
+        <div class="alert alert-danger"><i class="fas fa-exclamation-circle"></i> <%= messages.error.join ? messages.error.join(', ') : messages.error %></div>
+      </div>
+    <% } %>
+    <% if (messages.success && messages.success.length) { %>
+      <div class="container mt-3">
+        <div class="alert alert-success"><i class="fas fa-check-circle"></i> <%= messages.success.join ? messages.success.join(', ') : messages.success %></div>
+      </div>
+    <% } %>
+  <% } %>
+  <div class="row">
+    <div class="col-lg-8">
+      <% if (cart.length === 0) { %>
+        <div class="alert alert-info text-center">
+          <i class="fas fa-inbox fa-3x mb-3 d-block"></i>
+          <h4>Your cart is empty</h4>
+          <p class="mb-0">Start shopping to add items</p>
+        </div>
+        <div class="text-center mt-4">
+          <a href="/shop" class="btn btn-primary btn-lg"><i class="fas fa-arrow-left"></i> Continue Shopping</a>
+        </div>
+      <% } else { %>
+        <div class="bg-white rounded p-4">
+          <h5 class="mb-4"><i class="fas fa-list"></i> Cart Items (<span id="cart-count"><%= cart.length %></span>)</h5>
+          <% let total = 0; %>
+          <% for (let i = 0; i < cart.length; i++) { %>
+            <div class="cart-item" id="cart-item-<%= cart[i].id %>" data-id="<%= cart[i].id %>" data-name="<%= cart[i].productName %>" data-price="<%= cart[i].price %>">
+              <div class="row align-items-center">
+                <div class="col-md-2">
+                  <% if (cart[i].image) { %>
+                    <img src="/images/<%= cart[i].image %>" class="product-image" alt="<%= cart[i].productName %>">
+                  <% } else { %>
+                    <div class="bg-light d-flex align-items-center justify-content-center product-image"><i class="fas fa-image fa-2x text-muted"></i></div>
+                  <% } %>
+                </div>
+                <div class="col-md-5">
+                  <h6 class="mb-1"><%= cart[i].productName %></h6>
+                  <div class="meta">Price: $<%= cart[i].price.toFixed(2) %></div>
+                </div>
+                <div class="col-md-2 text-center">
+                  <div class="d-flex align-items-center justify-content-center">
+                    <span class="badge bg-primary" id="item-qty-<%= cart[i].id %>">x <%= cart[i].quantity %></span>
+                  </div>
+                </div>
+                <div class="col-md-3 text-end">
+                  <h6 class="text-success mb-0" id="item-total-<%= cart[i].id %>">$<%= (cart[i].price * cart[i].quantity).toFixed(2) %></h6>
+                  <small class="text-muted d-block mb-2"><%= cart[i].quantity %> × $<%= cart[i].price.toFixed(2) %></small>
+                  <div class="cart-actions">
+                    <form action="/cart/update" method="POST" class="js-cart-update-form d-inline-block me-1" data-item-id="<%= cart[i].id %>">
+                      <input type="hidden" name="id" value="<%= cart[i].id %>">
+                      <input type="number" name="quantity" value="<%= cart[i].quantity %>" min="1" class="form-control form-control-sm d-inline" style="width:90px; display:inline-block;">
+                      <button class="btn btn-cart-update btn-sm btn-success ms-2" type="submit"><i class="fas fa-sync-alt"></i> Update</button>
+                    </form>
+                    <button class="btn btn-cart-remove btn-sm btn-danger" type="button" data-id="<%= cart[i].id %>" data-name="<%= cart[i].productName %>"><i class="fas fa-trash"></i></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <% total += cart[i].price * cart[i].quantity; %>
+          <% } %>
+        </div>
+      <% } %>
+    </div>
+
+    <% if (cart.length > 0) { %>
+      <div class="col-lg-4">
+        <div class="cart-summary">
+          <h5 class="mb-4"><i class="fas fa-receipt"></i> Order Summary</h5>
+          <% let subtotal = 0; %>
+          <% for (let i = 0; i < cart.length; i++) { %>
+            <% subtotal += cart[i].price * cart[i].quantity; %>
+          <% } %>
+          <div class="summary-row">
+            <span>Subtotal:</span>
+            <span>$<span id="cart-subtotal"><%= subtotal.toFixed(2) %></span></span>
+          </div>
+          <div class="summary-row">
+            <span>Tax (10%):</span>
+            <span>$<span id="cart-tax"><%= (subtotal * 0.1).toFixed(2) %></span></span>
+          </div>
+          <div class="summary-row total">
+            <span>Total:</span>
+            <span>$<span id="cart-total"><%= (subtotal * 1.1).toFixed(2) %></span></span>
+          </div>
+          <form action="/checkout" method="POST" class="mt-4">
+            <div class="form-check mb-3">
+              <input class="form-check-input" type="checkbox" value="1" id="sendReceipt" name="sendReceipt" checked>
+              <label class="form-check-label" for="sendReceipt">
+                Send an e-receipt to my email
+                <% if (user && user.email) { %>
+                  <small class="text-muted">(<%= user.email %>)</small>
+                <% } %>
+              </label>
+            </div>
+            <button type="submit" class="btn btn-success w-100 btn-lg"><i class="fas fa-check-circle"></i> Complete Purchase</button>
+          </form>
+          <a href="/shop" class="btn btn-outline-primary w-100 mt-2"><i class="fas fa-arrow-left"></i> Continue Shopping</a>
+          <form action="/cart/clear" method="POST" class="mt-2" onsubmit="return confirm('Are you sure you want to clear your entire cart?');">
+            <button type="submit" class="btn btn-outline-danger w-100"><i class="fas fa-trash-alt"></i> Clear Cart</button>
+          </form>
+        </div>
+      </div>
+    <% } %>
+  </div>
+</div>
+
+</body>
+</html>
