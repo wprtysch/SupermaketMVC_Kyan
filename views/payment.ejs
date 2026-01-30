@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Select Payment Method - Supermarket</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <link rel="stylesheet" href="/theme.css">
+  <script src="https://www.paypal.com/sdk/js?client-id=<%= process.env.PAYPAL_CLIENT_ID %>&currency=SGD"></script>
+  <script src="https://js.stripe.com/v3/"></script>
+  <style>
+    body { background-color: #f8f9fa; }
+    .page-header { 
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
+      color: white; 
+      padding: 40px 0; 
+      margin-bottom: 40px; 
+    }
+    .payment-option {
+      background: white;
+      border-radius: 10px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+      padding: 30px;
+      margin-bottom: 20px;
+      transition: all 0.3s ease;
+      cursor: pointer;
+    }
+    .payment-option:hover {
+      transform: translateY(-5px);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.15);
+    }
+    .payment-icon {
+      font-size: 3rem;
+      margin-bottom: 15px;
+    }
+    .payment-btn {
+      width: 100%;
+      padding: 12px;
+      font-size: 1.1rem;
+      border-radius: 8px;
+    }
+    .wallet-balance {
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      color: white;
+      padding: 20px;
+      border-radius: 10px;
+      margin-bottom: 30px;
+    }
+  </style>
+</head>
+<body>
+  <%- include('partials/navbar') %>
+
+  <div class="page-header">
+    <div class="container">
+      <h1><i class="fas fa-credit-card"></i> Select Payment Method</h1>
+      <p class="mb-0">Choose how you'd like to pay for your order</p>
+    </div>
+  </div>
+
+  <div class="container pb-5">
+    <div class="row">
+      <div class="col-lg-8 mx-auto">
+        
+        <!-- Order Summary -->
+        <div class="card mb-4">
+          <div class="card-body">
+            <h5 class="mb-3">Order Summary</h5>
+            <div class="d-flex justify-content-between mb-2">
+              <span>Subtotal:</span>
+              <span>$<%= subtotal.toFixed(2) %></span>
+            </div>
+            <% if (discount > 0) { %>
+            <div class="d-flex justify-content-between mb-2 text-success">
+              <span>Discount:</span>
+              <span>-$<%= discount.toFixed(2) %></span>
+            </div>
+            <% } %>
+            <div class="d-flex justify-content-between mb-2">
+              <span>Tax (10%):</span>
+              <span>$<%= tax.toFixed(2) %></span>
+            </div>
+            <hr>
+            <div class="d-flex justify-content-between">
+              <strong>Total:</strong>
+              <strong class="text-success" id="order-total" data-total="<%= total.toFixed(2) %>">$<%= total.toFixed(2) %></strong>
+            </div>
+          </div>
+        </div>
+
+        <!-- Gift Card Section -->
+        <div class="card mb-4">
+          <div class="card-body">
+            <h5 class="mb-3"><i class="fas fa-gift text-primary me-2"></i>Have a Gift Card?</h5>
+            <div class="row">
+              <div class="col-md-8">
+                <input type="text" id="gift-card-code" class="form-control" placeholder="Enter gift card code" style="text-transform: uppercase;">
+              </div>
+              <div class="col-md-4">
+                <button type="button" class="btn btn-outline-primary w-100" onclick="applyGiftCard()">
+                  <i class="fas fa-check me-2"></i>Apply
+                </button>
+              </div>
+            </div>
+            <div id="gift-card-result" class="mt-3" style="display: none;"></div>
+            <small class="text-muted mt-2 d-block">
+              <i class="fas fa-info-circle me-1"></i>
+              Gift card balance will be applied at checkout. <a href="/giftcards/balance">Check balance</a>
+            </small>
+          </div>
+        </div>
+
+        <!-- Wallet Balance -->
+        <% if (walletBalance > 0) { %>
+        <div class="wallet-balance text-center">
+          <h5><i class="fas fa-wallet"></i> Wallet Balance</h5>
+          <h2 class="mb-0">$<%= walletBalance.toFixed(2) %></h2>
+          <% if (walletBalance >= total) { %>
+            <p class="mb-0 mt-2"><i class="fas fa-check-circle"></i> Sufficient balance to pay with wallet</p>
+          <% } else { %>
+            <p class="mb-0 mt-2">Additional $<%= (total - walletBalance).toFixed(2) %> needed</p>
+          <% } %>
+        </div>
+        <% } %>
+
+        <!-- Payment Options -->
+        <div class="row">
+          
+          <!-- Wallet Payment (if sufficient balance) -->
+          <% if (walletBalance >= total) { %>
+          <div class="col-md-6">
+            <div class="payment-option text-center">
+              <div class="payment-icon text-primary">
+                <i class="fas fa-wallet"></i>
+              </div>
+              <h4>Pay with Wallet</h4>
+              <p class="text-muted">Instant payment from your wallet balance</p>
+              <form action="/payment/wallet" method="POST" id="walletPaymentForm" onsubmit="return handleWalletSubmit(event)">
+                <button type="submit" class="btn btn-primary payment-btn" id="walletPayBtn">
+                  <i class="fas fa-wallet"></i> Use Wallet ($<%= walletBalance.toFixed(2) %>)
+                </button>
+              </form>
+            </div>
+          </div>
+          <% } %>
+          
+          <!-- NETS QR Payment -->
+          <div class="col-md-6">
+            <div class="payment-option text-center">
+              <div class="payment-icon" style="color: #764ba2;">
+                <i class="fas fa-qrcode"></i>
+              </div>
+              <h4>NETS QR</h4>
+              <p class="text-muted">Scan QR code to pay with your banking app</p>
+              <form action="/generateNETSQR" method="POST">
+                <input type="hidden" name="cartTotal" value="<%= total.toFixed(2) %>">
+                <button type="submit" class="btn payment-btn" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border: none;">
+                  <i class="fas fa-qrcode"></i> Pay with NETS
+                </button>
+              </form>
+            </div>
+          </div>
+
+          <!-- PayPal Payment -->
+          <div class="col-md-6">
+            <div class="payment-option text-center">
+              <div class="payment-icon text-primary">
+                <i class="fab fa-paypal"></i>
+              </div>
+              <h4>PayPal</h4>
+              <p class="text-muted">Pay securely with your PayPal account</p>
+              <div id="paypal-button-container"></div>
+            </div>
+          </div>
+
+          <!-- Stripe Payment -->
+          <div class="col-md-6">
+            <div class="payment-option text-center">
+              <div class="payment-icon text-success">
+                <i class="fab fa-stripe"></i>
+              </div>
+              <h4>Stripe</h4>
+              <p class="text-muted">Pay with credit or debit card</p>
+              <button id="stripe-button" class="btn btn-success payment-btn">
+                <i class="fas fa-credit-card"></i> Pay with Stripe
+              </button>
+            </div>
+          </div>
+
+        </div>
+
+        <div class="text-center mt-4">
+          <a href="/cart" class="btn btn-outline-secondary">
+            <i class="fas fa-arrow-left"></i> Back to Cart
+          </a>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const cartTotal = <%= total %>;
+    
+    // PayPal Integration
+    if (typeof paypal !== 'undefined') {
+      paypal.Buttons({
+        style: {
+          layout: 'vertical',
+          color: 'gold',
+          shape: 'rect',
+          label: 'pay'
+        },
+        createOrder: function (data, actions) {
+          return fetch('/api/paypal/create-order', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ amount: cartTotal.toFixed(2) })
+          })
+            .then(res => res.json())
+            .then(data => {
+              if (data.id) {
+                return data.id;
+              } else {
+                throw new Error('Failed to create order');
+              }
+            });
+        },
+        onApprove: function (data, actions) {
+          return fetch('/api/paypal/capture-order', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ orderID: data.orderID })
+          })
+            .then(res => res.json())
+            .then(details => {
+              if (details.success || details.status === "COMPLETED") {
+                window.location.href = '/payment/success?orderId=' + details.orderId + '&method=PayPal';
+              } else {
+                const errorMsg = details.error || 'Payment could not be completed';
+                window.location.href = '/payment/fail?error=' + encodeURIComponent(errorMsg) + '&method=PayPal';
+              }
+            })
+            .catch(err => {
+              console.error('Payment error:', err);
+              window.location.href = '/payment/fail?error=' + encodeURIComponent('Payment processing error') + '&method=PayPal';
+            });
+        },
+        onError: function (err) {
+          console.error('PayPal error:', err);
+          window.location.href = '/payment/fail?error=' + encodeURIComponent('An error occurred during payment') + '&method=PayPal';
+        }
+      }).render('#paypal-button-container');
+    }
+
+    // Gift Card Application
+    let appliedGiftCard = null;
+
+    async function applyGiftCard() {
+      const code = document.getElementById('gift-card-code').value.trim();
+      const resultDiv = document.getElementById('gift-card-result');
+      
+      if (!code) {
+        showGiftCardError('Please enter a gift card code');
+        return;
+      }
+      
+      try {
+        const response = await fetch('/giftcards/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code })
+        });
+        
+        const result = await response.json();
+        
+        if (result.valid) {
+          appliedGiftCard = result;
+          const currentTotal = parseFloat(document.getElementById('order-total').dataset.total);
+          const canPayFully = result.balance >= currentTotal;
+          
+          resultDiv.innerHTML = `
+            <div class="alert alert-success mb-0">
+              <div class="d-flex justify-content-between align-items-center mb-2">
+                <div>
+                  <i class="fas fa-check-circle me-2"></i>
+                  <strong>Gift Card Applied!</strong><br>
+                  <small>Available Balance: $${result.balance.toFixed(2)}</small>
+                </div>
+                <button type="button" class="btn btn-sm btn-danger" onclick="removeGiftCard()">
+                  <i class="fas fa-times"></i> Remove
+                </button>
+              </div>
+              ${canPayFully ? 
+                `<form action="/payment/giftcard" method="POST" class="mt-2">
+                  <input type="hidden" name="giftCardCode" value="${code}">
+                  <button type="submit" class="btn btn-success w-100">
+                    <i class="fas fa-gift me-2"></i>Pay with Gift Card ($${result.balance.toFixed(2)})
+                  </button>
+                </form>` : 
+                `<div class="alert alert-warning mt-2 mb-0">
+                  <small><i class="fas fa-info-circle me-1"></i>Gift card balance ($${result.balance.toFixed(2)}) is less than order total ($${currentTotal.toFixed(2)}). You can use it with another payment method.</small>
+                </div>`
+              }
+            </div>
+          `;
+          resultDiv.style.display = 'block';
+          document.getElementById('gift-card-code').disabled = true;
+          
+          // Store gift card code for payment processing
+          sessionStorage.setItem('giftCardCode', code);
+          sessionStorage.setItem('giftCardBalance', result.balance);
+        } else {
+          showGiftCardError(result.error || 'Invalid gift card code');
+        }
+      } catch (error) {
+        console.error('Error validating gift card:', error);
+        showGiftCardError('Error validating gift card. Please try again.');
+      }
+    }
+
+    function showGiftCardError(message) {
+      const resultDiv = document.getElementById('gift-card-result');
+      resultDiv.innerHTML = `
+        <div class="alert alert-danger mb-0">
+          <i class="fas fa-exclamation-triangle me-2"></i>${message}
+        </div>
+      `;
+      resultDiv.style.display = 'block';
+    }
+
+    function removeGiftCard() {
+      appliedGiftCard = null;
+      document.getElementById('gift-card-code').value = '';
+      document.getElementById('gift-card-code').disabled = false;
+      document.getElementById('gift-card-result').style.display = 'none';
+      sessionStorage.removeItem('giftCardCode');
+    }
+
+    // Stripe Integration
+    <% if (process.env.STRIPE_PUBLISHABLE_KEY) { %>
+    const stripe = Stripe('<%= process.env.STRIPE_PUBLISHABLE_KEY %>');
+    
+    document.getElementById('stripe-button').addEventListener('click', async () => {
+      const button = document.getElementById('stripe-button');
+      button.disabled = true;
+      button.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Processing...';
+      
+      try {
+        const response = await fetch('/api/stripe/create-payment-intent', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ amount: cartTotal.toFixed(2) })
+        });
+        
+        const data = await response.json();
+        
+        if (!data.success) {
+          throw new Error(data.error || 'Failed to create payment intent');
+        }
+        
+        window.location.href = '/stripe/checkout?clientSecret=' + data.clientSecret + '&amount=' + cartTotal.toFixed(2);
+      } catch (error) {
+        console.error('Stripe error:', error);
+        alert('Payment failed: ' + error.message);
+        button.disabled = false;
+        button.innerHTML = '<i class="fas fa-credit-card"></i> Pay with Stripe';
+      }
+    });
+    <% } %>
+  </script>
+
+  <script>
+    let isSubmitting = false;
+    
+    function handleWalletSubmit(event) {
+      if (isSubmitting) {
+        event.preventDefault();
+        return false;
+      }
+      
+      isSubmitting = true;
+      const btn = document.getElementById('walletPayBtn');
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Processing...';
+      return true;
+    }
+  </script>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>

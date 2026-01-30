@@ -123,9 +123,162 @@ async function sendEReceipt(email, orderId, items, subtotal, tax, total) {
     }
 }
 
+/**
+ * Send refund notification to the customer
+ * @param {string} email - Customer email address
+ * @param {string} orderId - Order ID
+ * @param {number} refundAmount - Refund amount
+ * @param {string} reason - Reason for refund
+ */
+async function sendRefundNotification(email, orderId, refundAmount, reason) {
+    try {
+        if (!process.env.EMAIL_USER) {
+            console.warn('Email service not configured. Skipping refund notification.');
+            return { success: false, message: 'Email service not configured' };
+        }
+
+        const htmlBody = `
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <style>
+                    body { font-family: Arial, sans-serif; color: #333; }
+                    .container { max-width: 600px; margin: 0 auto; padding: 20px; background: #f9f9f9; border-radius: 8px; }
+                    .header { background: linear-gradient(135deg, #28a745 0%, #20c997 100%); color: white; padding: 20px; text-align: center; border-radius: 8px 8px 0 0; }
+                    .content { background: white; padding: 20px; border-radius: 0 0 8px 8px; }
+                    .order-id { font-size: 1.2rem; font-weight: bold; color: #28a745; margin: 10px 0; }
+                    .refund-amount { font-size: 1.5rem; font-weight: bold; color: #28a745; margin: 15px 0; }
+                    .info-box { background: #f8f9fa; padding: 15px; border-left: 4px solid #28a745; margin: 20px 0; }
+                    .footer { margin-top: 20px; text-align: center; font-size: 0.9rem; color: #666; }
+                </style>
+            </head>
+            <body>
+                <div class="container">
+                    <div class="header">
+                        <h1>✓ Refund Processed</h1>
+                    </div>
+                    <div class="content">
+                        <p>We have processed a refund for your order.</p>
+                        <div class="order-id">Order ID: ${orderId}</div>
+                        <div class="refund-amount">Refund Amount: $${refundAmount.toFixed(2)}</div>
+                        
+                        <div class="info-box">
+                            <h4 style="margin-top: 0;">Refund Details</h4>
+                            <p><strong>Date:</strong> ${new Date().toLocaleString()}</p>
+                            <p><strong>Reason:</strong> ${reason || 'N/A'}</p>
+                            <p><strong>Processing Time:</strong> 5-10 business days</p>
+                        </div>
+
+                        <p style="margin-top: 20px;">
+                            The refund will be credited back to your original payment method within 5-10 business days. 
+                            The exact timing depends on your bank or card issuer.
+                        </p>
+
+                        <div class="footer">
+                            <p>If you have any questions about this refund, please contact our support team.</p>
+                            <p style="margin-top: 20px; font-size: 0.85rem;">Thank you for your patience and understanding.</p>
+                        </div>
+                    </div>
+                </div>
+            </body>
+            </html>
+        `;
+
+        // Send email
+        const result = await transporter.sendMail({
+            from: process.env.EMAIL_USER,
+            to: email,
+            subject: `Refund Processed - Order ${orderId}`,
+            html: htmlBody
+        });
+
+        console.log('Refund notification sent to:', email);
+        return { success: true, message: 'Refund notification sent', result };
+    } catch (error) {
+        console.error('Error sending refund notification:', error);
+        return { success: false, message: 'Failed to send refund notification', error };
+    }
+}
+
+/**
+ * Send gift card email
+ * @param {string} recipientEmail - Recipient email address
+ * @param {string} recipientName - Recipient name
+ * @param {string} code - Gift card code
+ * @param {number} amount - Gift card amount
+ * @param {string} message - Personal message
+ * @param {string} senderName - Sender's name
+ */
+async function sendGiftCard(recipientEmail, recipientName, code, amount, message, senderName) {
+    try {
+        if (!process.env.EMAIL_USER) {
+            console.warn('Email service not configured. Skipping gift card send.');
+            return { success: false, message: 'Email service not configured' };
+        }
+
+        const htmlBody = `
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <style>
+                    body { font-family: Arial, sans-serif; color: #333; }
+                    .container { max-width: 600px; margin: 0 auto; padding: 20px; background: #f9f9f9; }
+                    .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 30px; text-align: center; border-radius: 8px 8px 0 0; }
+                    .gift-card { background: white; padding: 30px; margin: 0; border-radius: 0 0 8px 8px; text-align: center; }
+                    .code { font-size: 2rem; font-weight: bold; color: #667eea; letter-spacing: 2px; padding: 20px; background: #f0f4ff; border-radius: 8px; margin: 20px 0; font-family: 'Courier New', monospace; }
+                    .amount { font-size: 1.5rem; color: #28a745; font-weight: bold; margin: 15px 0; }
+                    .message-box { background: #fff9e6; padding: 15px; border-left: 4px solid #ffc107; margin: 20px 0; text-align: left; }
+                    .btn { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 8px; display: inline-block; margin-top: 20px; }
+                    .footer { text-align: center; font-size: 0.9rem; color: #999; margin-top: 20px; padding: 20px; }
+                </style>
+            </head>
+            <body>
+                <div class="container">
+                    <div class="header">
+                        <h1>🎁 You've Received a Gift Card!</h1>
+                    </div>
+                    <div class="gift-card">
+                        <h2>Hi ${recipientName || 'there'}!</h2>
+                        <p style="font-size: 1.1rem;">${senderName} has sent you a gift card worth</p>
+                        <div class="amount">$${amount.toFixed(2)}</div>
+                        ${message ? `<div class="message-box"><strong>Personal Message:</strong><br>${message}</div>` : ''}
+                        <p style="margin-top: 30px;"><strong>Your Gift Card Code:</strong></p>
+                        <div class="code">${code}</div>
+                        <p style="color: #666; margin-top: 20px;">Use this code at checkout to redeem your gift card!</p>
+                        <a href="${process.env.APP_URL || 'http://localhost:3000'}/giftcards/balance" class="btn">
+                            Check Balance
+                        </a>
+                        <div class="footer">
+                            This gift card will expire in 1 year from the date of purchase.<br>
+                            For support, contact our customer service team.
+                        </div>
+                    </div>
+                </div>
+            </body>
+            </html>
+        `;
+
+        const mailOptions = {
+            from: `"Supermarket Gift Cards" <${process.env.EMAIL_USER}>`,
+            to: recipientEmail,
+            subject: `🎁 You've Received a $${amount.toFixed(2)} Gift Card!`,
+            html: htmlBody
+        };
+
+        const info = await transporter.sendMail(mailOptions);
+        console.log('Gift card email sent to:', recipientEmail);
+        return { success: true, messageId: info.messageId };
+    } catch (error) {
+        console.error('Error sending gift card email:', error);
+        throw error;
+    }
+}
+
 // Verify transporter connectivity (returns a Promise)
 function verifyTransporter() {
     return transporter.verify();
 }
 
-module.exports = { sendEReceipt, verifyTransporter };
+module.exports = { sendEReceipt, sendRefundNotification, sendGiftCard, verifyTransporter };

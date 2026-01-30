@@ -1,13 +1,22 @@
+require('dotenv').config();
 const express = require('express');
 const session = require('express-session');
 const flash = require('connect-flash');
 const multer = require('multer');
+const axios = require('axios');
 const db = require('./db');
 const middleware = require('./middleware');
 const UserController = require('./controllers/UserController');
 const FinesController = require('./controllers/FinesController');
 const CartItemsController = require('./controllers/CartItemsController');
 const SettingsController = require('./controllers/SettingsController');
+const GiftCardController = require('./controllers/GiftCardController');
+const DiscountCode = require('./models/DiscountCode');
+const Wallet = require('./models/Wallet');
+const GiftCard = require('./models/GiftCard');
+const netsQr = require('./services/nets');
+const paypal = require('./services/paypal');
+const stripeService = require('./services/stripe');
 const bcrypt = require('bcrypt');
 const emailService = require('./utils/emailService');
 const app = express();
@@ -18,11 +27,31 @@ const storage = multer.diskStorage({
         cb(null, 'public/images'); // Directory to save uploaded files
     },
     filename: (req, file, cb) => {
-        cb(null, file.originalname); 
+        // Generate unique filename to prevent overwrite and path traversal
+        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        const ext = file.originalname.split('.').pop();
+        cb(null, file.fieldname + '-' + uniqueSuffix + '.' + ext); 
     }
 });
 
-const upload = multer({ storage: storage });
+// File filter to only allow images
+const fileFilter = (req, file, cb) => {
+    const allowedTypes = /jpeg|jpg|png|gif|webp/;
+    const extname = allowedTypes.test(file.originalname.toLowerCase().split('.').pop());
+    const mimetype = allowedTypes.test(file.mimetype);
+    
+    if (mimetype && extname) {
+        return cb(null, true);
+    } else {
+        cb(new Error('Only image files are allowed!'));
+    }
+};
+
+const upload = multer({ 
+    storage: storage,
+    fileFilter: fileFilter,
+    limits: { fileSize: 5 * 1024 * 1024 } // 5MB limit
+});
 
 // use shared db pool (db is a pool object)
 const connection = db;
@@ -40,11 +69,15 @@ app.use(express.json());
 
 //TO DO: Insert code for Session Middleware below 
 app.use(session({
-    secret: 'secret',
+    secret: process.env.SESSION_SECRET || 'your-super-secret-key-change-this-in-production',
     resave: false,
     saveUninitialized: true,
     // Session expires after 1 week of inactivity
-    cookie: { maxAge: 1000 * 60 * 60 * 24 * 7 } 
+    cookie: { 
+        maxAge: 1000 * 60 * 60 * 24 * 7,
+        httpOnly: true, // Prevent XSS attacks
+        secure: process.env.NODE_ENV === 'production' // Use HTTPS in production
+    } 
 }));
 
 app.use(flash());
@@ -251,6 +284,438 @@ app.get('/shopping', checkAuthenticated, (req, res) => {
     return res.redirect('/shop');
 });
 
+// ======= Gift Card Routes =======
+app.get('/giftcards/purchase', checkAuthenticated, GiftCardController.showPurchasePage);
+app.post('/giftcards/purchase', checkAuthenticated, GiftCardController.purchaseGiftCard);
+app.get('/giftcards/payment', checkAuthenticated, GiftCardController.showPaymentPage);
+app.get('/giftcards/success', checkAuthenticated, GiftCardController.showSuccessPage);
+app.get('/giftcards/balance', GiftCardController.showBalancePage);
+app.post('/giftcards/check-balance', GiftCardController.checkBalance);
+app.post('/giftcards/validate', GiftCardController.validateCode);
+app.get('/giftcards/my-cards', checkAuthenticated, GiftCardController.showMyGiftCards);
+
+// Gift Card Payment Processing Routes
+app.post('/giftcards/payment/wallet', checkAuthenticated, (req, res) => {
+    if (!req.session.giftCardPurchase) {
+        req.flash('error', 'No gift card purchase in progress');
+        return res.redirect('/giftcards/purchase');
+    }
+
+    const amount = req.session.giftCardPurchase.amount;
+    const userId = req.session.user.userId;
+
+    Wallet.getBalance(userId, (err, walletBalance) => {
+        if (err || walletBalance < amount) {
+            req.flash('error', 'Insufficient wallet balance');
+            return res.redirect('/giftcards/payment');
+        }
+
+        Wallet.deduct(userId, amount, 'Gift card purchase', null, (deductErr) => {
+            if (deductErr) {
+                req.flash('error', 'Payment failed');
+                return res.redirect('/giftcards/payment');
+            }
+
+            // Create gift card
+            const giftCardData = {
+                amount: amount,
+                purchasedBy: userId,
+                recipientEmail: req.session.giftCardPurchase.recipientEmail,
+                recipientName: req.session.giftCardPurchase.recipientName,
+                message: req.session.giftCardPurchase.message
+            };
+
+            GiftCard.create(giftCardData, (gcErr, giftCard) => {
+                if (gcErr) {
+                    // Refund wallet
+                    Wallet.deposit(userId, amount, 'Refund - Gift card creation failed', null, () => {});
+                    req.flash('error', 'Failed to create gift card. Wallet refunded.');
+                    return res.redirect('/giftcards/payment');
+                }
+
+                // Send email if needed
+                if (req.session.giftCardPurchase.sendEmail && req.session.giftCardPurchase.recipientEmail) {
+                    emailService.sendGiftCard(
+                        req.session.giftCardPurchase.recipientEmail,
+                        req.session.giftCardPurchase.recipientName,
+                        giftCard.code,
+                        giftCard.amount,
+                        req.session.giftCardPurchase.message,
+                        req.session.user.name
+                    ).catch(emailErr => console.error('Gift card email error:', emailErr));
+                }
+
+                delete req.session.giftCardPurchase;
+                req.flash('success', 'Gift card purchased successfully!');
+                req.flash('giftCardCode', giftCard.code);
+                req.flash('giftCardAmount', giftCard.amount);
+                res.redirect('/giftcards/success');
+            });
+        });
+    });
+});
+
+app.post('/giftcards/payment/nets', checkAuthenticated, async (req, res) => {
+    if (!req.session.giftCardPurchase) {
+        req.flash('error', 'No gift card purchase in progress');
+        return res.redirect('/giftcards/purchase');
+    }
+
+    const amount = req.session.giftCardPurchase.amount;
+    
+    try {
+        const requestBody = {
+            txn_id: "sandbox_nets|m|8ff8e5b6-d43e-4786-8ac5-7accf8c5bd9b",
+            amt_in_dollars: amount,
+            notify_mobile: 0,
+        };
+
+        const response = await axios.post(
+            `https://sandbox.nets.openapipaas.com/api/v1/common/payments/nets-qr/request`,
+            requestBody,
+            {
+                headers: {
+                    "api-key": process.env.NETS_API_KEY,
+                    "project-id": process.env.NETS_PROJECT_ID,
+                },
+            }
+        );
+
+        const qrData = response.data.result.data;
+
+        if (qrData.response_code === "00" && qrData.txn_status === 1 && qrData.qr_code) {
+            const txnRetrievalRef = qrData.txn_retrieval_ref;
+            
+            // Store reference in session for callback
+            req.session.giftCardNetsRef = txnRetrievalRef;
+
+            res.render("netsQr", {
+                total: amount,
+                title: "Gift Card Payment",
+                qrCodeUrl: `data:image/png;base64,${qrData.qr_code}`,
+                txnRetrievalRef: txnRetrievalRef,
+                networkCode: qrData.network_status,
+                timer: 300,
+                fullNetsResponse: response.data,
+                apiKey: process.env.NETS_API_KEY,
+                projectId: process.env.NETS_PROJECT_ID,
+                user: req.session.user,
+                isGiftCard: true
+            });
+        } else {
+            console.error('NETS QR generation failed:', qrData);
+            req.flash('error', 'Failed to generate QR code');
+            res.redirect('/giftcards/payment');
+        }
+    } catch (error) {
+        console.error('NETS QR generation error:', error.message);
+        req.flash('error', 'Payment initialization failed. Please try another method.');
+        res.redirect('/giftcards/payment');
+    }
+});
+
+app.get('/giftcards/payment/paypal/success', checkAuthenticated, async (req, res) => {
+    if (!req.session.giftCardPurchase) {
+        req.flash('error', 'No gift card purchase in progress');
+        return res.redirect('/giftcards/purchase');
+    }
+
+    const userId = req.session.user.userId;
+    const giftCardData = {
+        amount: req.session.giftCardPurchase.amount,
+        purchasedBy: userId,
+        recipientEmail: req.session.giftCardPurchase.recipientEmail,
+        recipientName: req.session.giftCardPurchase.recipientName,
+        message: req.session.giftCardPurchase.message
+    };
+
+    GiftCard.create(giftCardData, (err, giftCard) => {
+        if (err) {
+            req.flash('error', 'Failed to create gift card');
+            return res.redirect('/giftcards/payment');
+        }
+
+        if (req.session.giftCardPurchase.sendEmail && req.session.giftCardPurchase.recipientEmail) {
+            emailService.sendGiftCard(
+                req.session.giftCardPurchase.recipientEmail,
+                req.session.giftCardPurchase.recipientName,
+                giftCard.code,
+                giftCard.amount,
+                req.session.giftCardPurchase.message,
+                req.session.user.name
+            ).catch(emailErr => console.error('Gift card email error:', emailErr));
+        }
+
+        delete req.session.giftCardPurchase;
+        req.flash('success', 'Gift card purchased successfully!');
+        req.flash('giftCardCode', giftCard.code);
+        req.flash('giftCardAmount', giftCard.amount);
+        res.redirect('/giftcards/success');
+    });
+});
+
+app.post('/giftcards/payment/stripe/create-intent', checkAuthenticated, async (req, res) => {
+    if (!req.session.giftCardPurchase) {
+        return res.json({ success: false, error: 'No gift card purchase in progress' });
+    }
+
+    try {
+        const amount = req.session.giftCardPurchase.amount;
+        const result = await stripeService.createPaymentIntent(amount, 'sgd', {
+            purchaseType: 'giftcard',
+            userId: req.session.user.userId.toString(),
+            recipientEmail: req.session.giftCardPurchase.recipientEmail
+        });
+        
+        if (result.success) {
+            res.json({ success: true, clientSecret: result.clientSecret });
+        } else {
+            res.json({ success: false, error: result.error });
+        }
+    } catch (error) {
+        res.json({ success: false, error: error.message });
+    }
+});
+
+app.get('/giftcards/payment/stripe/checkout', checkAuthenticated, (req, res) => {
+    if (!req.session.giftCardPurchase) {
+        req.flash('error', 'No gift card purchase in progress');
+        return res.redirect('/giftcards/purchase');
+    }
+
+    res.render('stripeCheckout', {
+        user: req.session.user,
+        clientSecret: req.query.clientSecret,
+        amount: req.session.giftCardPurchase.amount,
+        isGiftCard: true,
+        process: process
+    });
+});
+
+app.post('/giftcards/payment/stripe/success', checkAuthenticated, async (req, res) => {
+    if (!req.session.giftCardPurchase) {
+        return res.json({ success: false, error: 'No gift card purchase in progress' });
+    }
+
+    const userId = req.session.user.userId;
+    const giftCardData = {
+        amount: req.session.giftCardPurchase.amount,
+        purchasedBy: userId,
+        recipientEmail: req.session.giftCardPurchase.recipientEmail,
+        recipientName: req.session.giftCardPurchase.recipientName,
+        message: req.session.giftCardPurchase.message
+    };
+
+    GiftCard.create(giftCardData, (err, giftCard) => {
+        if (err) {
+            return res.json({ success: false, error: 'Failed to create gift card' });
+        }
+
+        if (req.session.giftCardPurchase.sendEmail && req.session.giftCardPurchase.recipientEmail) {
+            emailService.sendGiftCard(
+                req.session.giftCardPurchase.recipientEmail,
+                req.session.giftCardPurchase.recipientName,
+                giftCard.code,
+                giftCard.amount,
+                req.session.giftCardPurchase.message,
+                req.session.user.name
+            ).catch(emailErr => console.error('Gift card email error:', emailErr));
+        }
+
+        delete req.session.giftCardPurchase;
+        res.json({ 
+            success: true, 
+            redirectUrl: '/giftcards/success',
+            giftCardCode: giftCard.code,
+            giftCardAmount: giftCard.amount
+        });
+    });
+});
+
+
+// ======= Wallet Routes =======
+// Wallet top-up page
+app.get('/wallet/topup', checkAuthenticated, (req, res) => {
+    if (!req.session.user || !req.session.user.userId) {
+        console.error('User session invalid');
+        req.flash('error', 'Please log in to access wallet');
+        return res.redirect('/login');
+    }
+    
+    Wallet.getBalance(req.session.user.userId, (err, balance) => {
+        if (err) {
+            console.error('Error fetching wallet balance:', err);
+            req.flash('error', 'Error loading wallet');
+            return res.redirect('/');
+        }
+        res.render('wallet/topup', { 
+            user: req.session.user,
+            walletBalance: balance,
+            process: process,
+            messages: { error: req.flash('error'), success: req.flash('success') }
+        });
+    });
+});
+
+// Wallet Stripe top-up
+app.get('/wallet/topup/stripe', checkAuthenticated, async (req, res) => {
+    const amount = parseFloat(req.query.amount);
+    
+    if (!amount || amount < 10 || amount > 500) {
+        req.flash('error', 'Invalid amount. Please enter an amount between $10 and $500');
+        return res.redirect('/wallet/topup');
+    }
+    
+    try {
+        const result = await stripeService.createPaymentIntent(
+            amount,
+            'sgd',
+            { type: 'wallet_topup', userId: req.session.user.userId.toString() }
+        );
+        
+        if (!result.success) {
+            console.error('Stripe error:', result.error);
+            req.flash('error', 'Failed to initialize payment');
+            return res.redirect('/wallet/topup');
+        }
+        
+        res.render('stripeCheckout', {
+            user: req.session.user,
+            clientSecret: result.clientSecret,
+            amount: amount,
+            type: 'wallet_topup'
+        });
+    } catch (error) {
+        console.error('Stripe wallet topup error:', error);
+        req.flash('error', 'Failed to initialize payment');
+        res.redirect('/wallet/topup');
+    }
+});
+
+// Wallet NETS top-up
+app.get('/wallet/topup/nets', checkAuthenticated, async (req, res) => {
+    const amount = parseFloat(req.query.amount);
+    
+    if (!amount || amount < 10 || amount > 500) {
+        req.flash('error', 'Invalid amount. Please enter an amount between $10 and $500');
+        return res.redirect('/wallet/topup');
+    }
+    
+    try {
+        const txnRef = `WALLET_${Date.now()}_${req.session.user.userId}`;
+        
+        const requestBody = {
+            txn_id: "sandbox_nets|m|8ff8e5b6-d43e-4786-8ac5-7accf8c5bd9b",
+            amt_in_dollars: amount,
+            notify_mobile: 0,
+        };
+
+        const response = await axios.post(
+            `https://sandbox.nets.openapipaas.com/api/v1/common/payments/nets-qr/request`,
+            requestBody,
+            {
+                headers: {
+                    "api-key": process.env.NETS_API_KEY,
+                    "project-id": process.env.NETS_PROJECT_ID,
+                },
+            }
+        );
+
+        const qrData = response.data.result.data;
+
+        if (qrData.response_code === "00" && qrData.txn_status === 1 && qrData.qr_code) {
+            req.session.walletTopup = { amount, txnRef: qrData.txn_retrieval_ref };
+            
+            res.render('netsQr', {
+                user: req.session.user,
+                total: amount,
+                title: "Wallet Top-up - Scan to Pay",
+                qrCodeUrl: `data:image/png;base64,${qrData.qr_code}`,
+                txnRetrievalRef: qrData.txn_retrieval_ref,
+                networkCode: qrData.network_status,
+                timer: 300,
+                fullNetsResponse: response.data,
+                apiKey: process.env.NETS_API_KEY,
+                projectId: process.env.NETS_PROJECT_ID,
+                type: 'wallet_topup'
+            });
+        } else {
+            console.error('NETS QR generation failed:', qrData);
+            req.flash('error', 'Failed to generate QR code');
+            res.redirect('/wallet/topup');
+        }
+    } catch (error) {
+        console.error('NETS wallet topup error:', error);
+        req.flash('error', 'Failed to generate QR code');
+        res.redirect('/wallet/topup');
+    }
+});
+
+// Wallet transaction history
+app.get('/wallet/history', checkAuthenticated, (req, res) => {
+    Wallet.getBalance(req.session.user.userId, (balErr, balance) => {
+        if (balErr) {
+            console.error('Error fetching wallet balance:', balErr);
+            req.flash('error', 'Error loading wallet');
+            return res.redirect('/');
+        }
+        
+        Wallet.getTransactions(req.session.user.userId, 50, (txnErr, transactions) => {
+            if (txnErr) {
+                console.error('Error fetching transactions:', txnErr);
+                req.flash('error', 'Error loading transactions');
+                return res.redirect('/');
+            }
+            
+            res.render('wallet/history', {
+                user: req.session.user,
+                walletBalance: balance,
+                transactions
+            });
+        });
+    });
+});
+
+// PayPal wallet top-up capture
+app.post('/wallet/topup/paypal/capture', checkAuthenticated, async (req, res) => {
+    try {
+        const { orderID, amount } = req.body;
+        const capture = await paypal.captureOrder(orderID);
+        
+        if (capture.status === 'COMPLETED') {
+            const captureId = capture.purchase_units?.[0]?.payments?.captures?.[0]?.id || capture.id || orderID;
+            
+            Wallet.deposit(
+                req.session.user.userId,
+                parseFloat(amount),
+                'Wallet top-up via PayPal',
+                captureId,
+                (err, newBalance) => {
+                    if (err) {
+                        console.error('Error adding wallet funds:', err);
+                        return res.json({ success: false, error: 'Failed to add funds' });
+                    }
+                    res.json({ success: true, balance: newBalance });
+                }
+            );
+        } else {
+            res.json({ success: false, error: 'Payment not completed' });
+        }
+    } catch (error) {
+        console.error('PayPal top-up error:', error);
+        res.json({ success: false, error: error.message });
+    }
+});
+
+// Top-up success page
+app.get('/wallet/topup/success', checkAuthenticated, (req, res) => {
+    const amount = req.query.amount || '0.00';
+    res.render('wallet/success', {
+        user: req.session.user,
+        amount
+    });
+});
+
 app.post('/add-to-cart/:id', checkAuthenticated, (req, res) => {
     const productId = parseInt(req.params.id);
     const quantity = parseInt(req.body.quantity) || 1;
@@ -305,10 +770,22 @@ app.post('/add-to-cart/:id', checkAuthenticated, (req, res) => {
 
 app.get('/cart', checkAuthenticated, (req, res) => {
     const cart = req.session.cart || [];
-    res.render('cart', { 
-        cart, 
-        user: req.session.user,
-        messages: { error: req.flash('error'), success: req.flash('success') }
+    const appliedDiscount = req.session.appliedDiscount || null;
+    
+    // Fetch wallet balance
+    Wallet.getBalance(req.session.user.userId, (err, walletBalance) => {
+        if (err) {
+            console.error('Error fetching wallet balance:', err);
+            walletBalance = 0;
+        }
+        
+        res.render('cart', { 
+            cart, 
+            appliedDiscount,
+            walletBalance: walletBalance || 0,
+            user: req.session.user,
+            messages: { error: req.flash('error'), success: req.flash('success') }
+        });
     });
 });
 
@@ -385,6 +862,365 @@ app.post('/cart/clear', checkAuthenticated, (req, res) => {
     req.flash('success', 'Cart cleared successfully');
     res.redirect('/cart');
 });
+
+// Payment page route
+app.get('/payment', checkAuthenticated, (req, res) => {
+    const cart = req.session.cart || [];
+    
+    if (cart.length === 0) {
+        req.flash('error', 'Your cart is empty');
+        return res.redirect('/cart');
+    }
+    
+    // Calculate totals
+    let subtotal = 0;
+    cart.forEach(item => {
+        subtotal += item.price * item.quantity;
+    });
+    
+    const appliedDiscount = req.session.appliedDiscount || null;
+    let discount = 0;
+    if (appliedDiscount) {
+        if (appliedDiscount.type === 'percentage') {
+            discount = subtotal * (appliedDiscount.value / 100);
+        } else {
+            discount = appliedDiscount.value;
+        }
+    }
+    
+    const discountedSubtotal = subtotal - discount;
+    const tax = discountedSubtotal * 0.1; // 10% tax on discounted amount
+    const total = discountedSubtotal + tax;
+    
+    // Get wallet balance
+    Wallet.getBalance(req.session.user.userId, (err, walletBalance) => {
+        if (err) {
+            console.error('Error fetching wallet balance:', err);
+            walletBalance = 0;
+        }
+        
+        res.render('payment', {
+            cart,
+            subtotal,
+            discount,
+            tax,
+            total,
+            walletBalance: walletBalance || 0,
+            appliedDiscount,
+            user: req.session.user,
+            messages: { error: req.flash('error'), success: req.flash('success') }
+        });
+    });
+});
+
+// Process wallet payment
+app.post('/payment/wallet', checkAuthenticated, (req, res) => {
+    const cart = req.session.cart || [];
+    
+    if (cart.length === 0) {
+        req.flash('error', 'Your cart is empty');
+        return res.redirect('/cart');
+    }
+    
+    // Calculate totals
+    let subtotal = 0;
+    cart.forEach(item => {
+        subtotal += item.price * item.quantity;
+    });
+    
+    const appliedDiscount = req.session.appliedDiscount || null;
+    let discount = 0;
+    if (appliedDiscount) {
+        if (appliedDiscount.type === 'percentage') {
+            discount = subtotal * (appliedDiscount.value / 100);
+        } else {
+            discount = appliedDiscount.value;
+        }
+    }
+    
+    const discountedSubtotal = subtotal - discount;
+    const tax = discountedSubtotal * 0.1;
+    const total = discountedSubtotal + tax;
+    const userId = req.session.user.userId;
+    
+    // Check wallet balance first
+    Wallet.getBalance(userId, (err, walletBalance) => {
+        if (err) {
+            console.error('Error fetching wallet balance:', err);
+            req.flash('error', 'Error processing payment. Please try again.');
+            return res.redirect('/payment');
+        }
+        
+        if (walletBalance < total) {
+            req.flash('error', `Insufficient wallet balance. You have $${walletBalance.toFixed(2)} but need $${total.toFixed(2)}`);
+            return res.redirect('/payment');
+        }
+        
+        // Deduct from wallet
+        const description = `Purchase of ${cart.length} item(s)`;
+        Wallet.deduct(userId, total, description, null, (deductErr, transaction) => {
+            if (deductErr) {
+                console.error('Error deducting from wallet:', deductErr);
+                req.flash('error', 'Error processing payment. Please try again.');
+                return res.redirect('/payment');
+            }
+            
+            // Generate unique order ID
+            const orderId = 'WLT' + Date.now() + Math.random().toString(36).substring(2, 9).toUpperCase();
+            
+            // Create order in database using correct schema
+            const orderSql = 'INSERT INTO orders (orderId, userId, subtotal, tax, total, orderDate, paymentProvider, paymentReference) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+            const orderDate = new Date();
+            const subtotalValue = subtotal - discount;
+            
+            connection.query(orderSql, [orderId, userId, subtotalValue, tax, total, orderDate, 'Wallet', transaction.id], (orderErr, orderResult) => {
+                if (orderErr) {
+                    console.error('Error creating order:', orderErr);
+                    // Refund the wallet
+                    Wallet.deposit(userId, total, 'Refund - Order creation failed', null, () => {});
+                    req.flash('error', 'Error creating order. Your wallet has been refunded.');
+                    return res.redirect('/payment');
+                }
+                
+                // Increment discount usage if applicable
+                if (appliedDiscount && appliedDiscount.id) {
+                    const DiscountCode = require('./models/DiscountCode');
+                    DiscountCode.incrementUsage(appliedDiscount.id, (discErr) => {
+                        if (discErr) console.error('Error incrementing discount usage:', discErr);
+                    });
+                }
+                
+                // Insert order items using correct schema
+                const itemsSql = 'INSERT INTO order_items (orderId, productId, productName, quantity, price) VALUES ?';
+                const itemsValues = cart.map(item => [orderId, item.id, item.productName, item.quantity, item.price]);
+                
+                connection.query(itemsSql, [itemsValues], (itemsErr) => {
+                    if (itemsErr) {
+                        console.error('Error saving order items:', itemsErr);
+                        req.flash('error', 'Error processing order. Please contact support.');
+                        return res.redirect('/payment');
+                    }
+                    
+                    // Update product stock (using quantity column)
+                    const updatePromises = cart.map(item => {
+                        return new Promise((resolve, reject) => {
+                            const updateQuery = 'UPDATE products SET quantity = quantity - ? WHERE id = ?';
+                            connection.query(updateQuery, [item.quantity, item.id], (updateErr) => {
+                                if (updateErr) return reject(updateErr);
+                                resolve();
+                            });
+                        });
+                    });
+                    
+                    Promise.all(updatePromises)
+                        .then(async () => {
+                            // Send email notification (non-blocking, don't wait for it)
+                            try {
+                                const emailService = require('./utils/emailService');
+                                emailService.sendEReceipt(
+                                    req.session.user.email,
+                                    orderId,
+                                    cart,
+                                    subtotalValue,
+                                    tax,
+                                    total
+                                ).catch(emailErr => {
+                                    console.error('Error sending confirmation email:', emailErr);
+                                });
+                            } catch (emailErr) {
+                                console.error('Error loading email service:', emailErr);
+                            }
+                            
+                            // Clear cart and redirect
+                            req.session.cart = [];
+                            req.session.appliedDiscount = null;
+                            
+                            req.flash('success', `Payment successful! Order #${orderId} has been placed.`);
+                            res.redirect(`/payment/success?orderId=${orderId}&method=Wallet`);
+                        })
+                        .catch(updateErr => {
+                            console.error('Error updating product stock:', updateErr);
+                            req.flash('error', 'Error processing order. Please contact support.');
+                            res.redirect('/payment');
+                        });
+                });
+            });
+        });
+    });
+});
+
+// Gift Card Payment Route
+app.post('/payment/giftcard', checkAuthenticated, (req, res) => {
+    const cart = req.session.cart || [];
+    const { giftCardCode } = req.body;
+    
+    if (cart.length === 0) {
+        req.flash('error', 'Your cart is empty');
+        return res.redirect('/cart');
+    }
+    
+    if (!giftCardCode) {
+        req.flash('error', 'No gift card code provided');
+        return res.redirect('/payment');
+    }
+    
+    // Calculate totals
+    let subtotal = 0;
+    cart.forEach(item => {
+        subtotal += item.price * item.quantity;
+    });
+    
+    const appliedDiscount = req.session.appliedDiscount || null;
+    let discount = 0;
+    if (appliedDiscount) {
+        if (appliedDiscount.type === 'percentage') {
+            discount = subtotal * (appliedDiscount.value / 100);
+        } else {
+            discount = appliedDiscount.value;
+        }
+    }
+    
+    const discountedSubtotal = subtotal - discount;
+    const tax = discountedSubtotal * 0.1;
+    const total = discountedSubtotal + tax;
+    const userId = req.session.user.userId;
+    
+    // Validate and use gift card
+    GiftCard.validate(giftCardCode, (err, giftCard) => {
+        if (err) {
+            req.flash('error', 'Invalid gift card: ' + err.message);
+            return res.redirect('/payment');
+        }
+        
+        const giftCardBalance = parseFloat(giftCard.currentBalance);
+        
+        if (giftCardBalance < total) {
+            req.flash('error', `Insufficient gift card balance. You have $${giftCardBalance.toFixed(2)} but need $${total.toFixed(2)}`);
+            return res.redirect('/payment');
+        }
+        
+        // Generate unique order ID
+        const orderId = 'GC' + Date.now() + Math.random().toString(36).substring(2, 9).toUpperCase();
+        
+        // Redeem gift card
+        GiftCard.redeem(giftCardCode, total, userId, orderId, (redeemErr, redeemResult) => {
+            if (redeemErr) {
+                console.error('Error redeeming gift card:', redeemErr);
+                req.flash('error', 'Error processing gift card payment. Please try again.');
+                return res.redirect('/payment');
+            }
+            
+            // Create order in database
+            const orderSql = 'INSERT INTO orders (orderId, userId, subtotal, tax, total, orderDate, paymentProvider, paymentReference) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+            const orderDate = new Date();
+            const subtotalValue = subtotal - discount;
+            
+            connection.query(orderSql, [orderId, userId, subtotalValue, tax, total, orderDate, 'Gift Card', giftCardCode], (orderErr, orderResult) => {
+                if (orderErr) {
+                    console.error('Error creating order:', orderErr);
+                    req.flash('error', 'Error creating order. Please contact support.');
+                    return res.redirect('/payment');
+                }
+                
+                // Increment discount usage if applicable
+                if (appliedDiscount && appliedDiscount.id) {
+                    const DiscountCode = require('./models/DiscountCode');
+                    DiscountCode.incrementUsage(appliedDiscount.id, (discErr) => {
+                        if (discErr) console.error('Error incrementing discount usage:', discErr);
+                    });
+                }
+                
+                // Insert order items
+                const itemsSql = 'INSERT INTO order_items (orderId, productId, productName, quantity, price) VALUES ?';
+                const itemsValues = cart.map(item => [orderId, item.id, item.productName, item.quantity, item.price]);
+                
+                connection.query(itemsSql, [itemsValues], (itemsErr) => {
+                    if (itemsErr) {
+                        console.error('Error saving order items:', itemsErr);
+                        req.flash('error', 'Error processing order. Please contact support.');
+                        return res.redirect('/payment');
+                    }
+                    
+                    // Update product stock
+                    const updatePromises = cart.map(item => {
+                        return new Promise((resolve, reject) => {
+                            const updateQuery = 'UPDATE products SET quantity = quantity - ? WHERE id = ?';
+                            connection.query(updateQuery, [item.quantity, item.id], (updateErr) => {
+                                if (updateErr) return reject(updateErr);
+                                resolve();
+                            });
+                        });
+                    });
+                    
+                    Promise.all(updatePromises)
+                        .then(async () => {
+                            // Send email notification
+                            try {
+                                const emailService = require('./utils/emailService');
+                                emailService.sendEReceipt(
+                                    req.session.user.email,
+                                    orderId,
+                                    cart,
+                                    subtotalValue,
+                                    tax,
+                                    total
+                                ).catch(emailErr => {
+                                    console.error('Error sending confirmation email:', emailErr);
+                                });
+                            } catch (emailErr) {
+                                console.error('Error loading email service:', emailErr);
+                            }
+                            
+                            // Clear cart and redirect
+                            req.session.cart = [];
+                            req.session.appliedDiscount = null;
+                            
+                            req.flash('success', `Payment successful! Order #${orderId} has been placed. Gift card remaining balance: $${redeemResult.remainingBalance.toFixed(2)}`);
+                            res.redirect(`/payment/success?orderId=${orderId}&method=Gift Card`);
+                        })
+                        .catch(updateErr => {
+                            console.error('Error updating product stock:', updateErr);
+                            req.flash('error', 'Error processing order. Please contact support.');
+                            res.redirect('/payment');
+                        });
+                });
+            });
+        });
+    });
+});
+
+// Helper function to process gift card payment
+async function processGiftCardPayment(giftCardCode, amount, userId, orderId) {
+    return new Promise((resolve, reject) => {
+        if (!giftCardCode) {
+            return resolve({ used: false, amount: 0 });
+        }
+        
+        GiftCard.validate(giftCardCode, (err, giftCard) => {
+            if (err) {
+                console.error('Gift card validation error:', err);
+                return resolve({ used: false, amount: 0, error: err.message });
+            }
+            
+            const giftCardBalance = parseFloat(giftCard.currentBalance);
+            const amountToUse = Math.min(giftCardBalance, amount);
+            
+            GiftCard.redeem(giftCardCode, amountToUse, userId, orderId, (redeemErr, result) => {
+                if (redeemErr) {
+                    console.error('Gift card redemption error:', redeemErr);
+                    return resolve({ used: false, amount: 0, error: redeemErr.message });
+                }
+                
+                resolve({
+                    used: true,
+                    amount: amountToUse,
+                    remainingBalance: result.remainingBalance,
+                    fullyRedeemed: result.fullyRedeemed
+                });
+            });
+        });
+    });
+}
 
 // ======= Routes for fines feature (from StudentFinesApp) =======
 app.get('/fines', checkAuthenticated, checkAdmin, FinesController.list);
@@ -530,6 +1366,307 @@ app.post('/support/submit', checkAuthenticated, (req, res) => {
     });
 });
 
+// ======= Refund Management Routes =======
+// Admin view all orders for refund management
+app.get('/admin/refunds', checkAuthenticated, checkAdmin, (req, res) => {
+    const sql = `
+        SELECT o.orderId, o.userId, o.subtotal, o.tax, o.total, o.orderDate,
+               o.refundedAmount, o.refundStatus, o.paymentProvider, o.paymentReference,
+               u.username as userName, u.email as userEmail,
+               oi.productId, oi.productName, oi.quantity, oi.price
+        FROM orders o
+        LEFT JOIN users u ON o.userId = u.id
+        LEFT JOIN order_items oi ON o.orderId = oi.orderId
+        ORDER BY o.orderDate DESC
+    `;
+    
+    connection.query(sql, (err, results) => {
+        if (err) {
+            console.error('Error fetching orders for refunds:', err);
+            req.flash('error', 'Error loading orders');
+            return res.redirect('/admin/dashboard');
+        }
+        
+        // Group items by orderId
+        const ordersMap = {};
+        results.forEach(row => {
+            if (!ordersMap[row.orderId]) {
+                ordersMap[row.orderId] = {
+                    orderId: row.orderId,
+                    userId: row.userId,
+                    userName: row.userName,
+                    userEmail: row.userEmail,
+                    subtotal: parseFloat(row.subtotal),
+                    tax: parseFloat(row.tax),
+                    total: parseFloat(row.total),
+                    orderDate: row.orderDate,
+                    refundedAmount: parseFloat(row.refundedAmount) || 0,
+                    refundStatus: row.refundStatus || 'none',
+                    paymentProvider: row.paymentProvider,
+                    paymentReference: row.paymentReference,
+                    items: []
+                };
+            }
+            if (row.productId) {
+                ordersMap[row.orderId].items.push({
+                    id: row.productId,
+                    productName: row.productName,
+                    quantity: row.quantity,
+                    price: parseFloat(row.price)
+                });
+            }
+        });
+        
+        const orders = Object.values(ordersMap);
+        res.render('admin/refunds', { 
+            orders, 
+            user: req.session.user,
+            messages: { error: req.flash('error'), success: req.flash('success') }
+        });
+    });
+});
+
+// Process refund
+app.post('/admin/refunds/process', checkAuthenticated, checkAdmin, async (req, res) => {
+    const { orderId, refundType, refundAmount, reason, restoreInventory, refundToWallet } = req.body;
+    
+    try {
+        // Get order details
+        const orderSql = `
+            SELECT o.*, oi.productId, oi.quantity
+            FROM orders o
+            LEFT JOIN order_items oi ON o.orderId = oi.orderId
+            WHERE o.orderId = ?
+        `;
+        
+        connection.query(orderSql, [orderId], async (err, orderResults) => {
+            if (err || orderResults.length === 0) {
+                console.error('Error fetching order:', err);
+                req.flash('error', 'Order not found');
+                return res.redirect('/admin/refunds');
+            }
+            
+            const order = orderResults[0];
+            const orderItems = orderResults;
+            
+            // Parse numeric values from database
+            const orderTotal = parseFloat(order.total);
+            const orderRefunded = parseFloat(order.refundedAmount) || 0;
+            
+            // Calculate refund amount
+            let refundAmountFinal = 0;
+            if (refundType === 'full') {
+                refundAmountFinal = orderTotal - orderRefunded;
+            } else {
+                refundAmountFinal = parseFloat(refundAmount);
+            }
+            
+            // Validate refund amount
+            if (refundAmountFinal <= 0 || refundAmountFinal > (orderTotal - orderRefunded)) {
+                req.flash('error', 'Invalid refund amount');
+                return res.redirect('/admin/refunds');
+            }
+            
+            let refundResult = null;
+            let refundReference = null;
+            
+            // Check if refunding to wallet
+            if (refundToWallet === 'on') {
+                // Refund directly to wallet (instant)
+                Wallet.refund(
+                    order.userId,
+                    refundAmountFinal,
+                    `Refund for order ${orderId}: ${reason}`,
+                    `ORDER_${orderId}`,
+                    (walletErr, newBalance) => {
+                        if (walletErr) {
+                            req.flash('error', 'Wallet refund failed: ' + walletErr.message);
+                            return res.redirect('/admin/refunds');
+                        }
+                        
+                        refundResult = { success: true };
+                        refundReference = `WALLET_${Date.now()}`;
+                        
+                        // Continue with rest of refund processing
+                        completeRefundProcess();
+                    }
+                );
+                
+                // Function to complete the refund processing after wallet refund
+                function completeRefundProcess() {
+                    // Update order refund status
+                    const newRefundedAmount = parseFloat(orderRefunded) + parseFloat(refundAmountFinal);
+                    const newRefundStatus = newRefundedAmount >= orderTotal ? 'full' : 'partial';
+                    
+                    const updateOrderSql = `
+                        UPDATE orders 
+                        SET refundedAmount = ?, refundStatus = ?
+                        WHERE orderId = ?
+                    `;
+                    
+                    connection.query(updateOrderSql, [newRefundedAmount.toFixed(2), newRefundStatus, orderId], (updateErr) => {
+                        if (updateErr) {
+                            console.error('Error updating order:', updateErr);
+                        }
+                    });
+                    
+                    // Record refund in refunds table
+                    const insertRefundSql = `
+                        INSERT INTO refunds 
+                        (orderId, amount, reason, status, paymentProvider, refundReference, processedBy)
+                        VALUES (?, ?, ?, 'completed', ?, ?, ?)
+                    `;
+                    
+                    connection.query(insertRefundSql, [
+                        orderId,
+                        refundAmountFinal,
+                        reason,
+                        'Wallet',
+                        refundReference,
+                        req.session.user.userId
+                    ], (insertErr) => {
+                        if (insertErr) {
+                            console.error('Error recording refund:', insertErr);
+                        }
+                    });
+                    
+                    // Restore inventory if requested
+                    if (restoreInventory === 'on' && refundType === 'full') {
+                        for (let item of orderItems) {
+                            if (item.productId) {
+                                const restoreSql = 'UPDATE products SET quantity = quantity + ? WHERE id = ?';
+                                connection.query(restoreSql, [item.quantity, item.productId], (restoreErr) => {
+                                    if (restoreErr) {
+                                        console.error('Error restoring inventory:', restoreErr);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    
+                    // Get user email for notification
+                    connection.query('SELECT email FROM users WHERE id = ?', [order.userId], async (emailErr, userResults) => {
+                        if (!emailErr && userResults.length > 0) {
+                            const userEmail = userResults[0].email;
+                            try {
+                                await emailService.sendRefundNotification(userEmail, orderId, refundAmountFinal, reason);
+                            } catch (emailError) {
+                                console.error('Error sending refund email:', emailError);
+                            }
+                        }
+                    });
+                    
+                    req.flash('success', `Refund of $${refundAmountFinal.toFixed(2)} processed successfully to wallet`);
+                    res.redirect('/admin/refunds');
+                }
+                
+                return; // Exit here, will continue in callback
+            }
+            
+            // Process refund through payment provider
+            if (order.paymentProvider === 'Stripe') {
+                refundResult = await stripeService.createRefund(order.paymentReference, refundAmountFinal);
+                if (refundResult.success) {
+                    refundReference = refundResult.refundId;
+                }
+            } else if (order.paymentProvider === 'PayPal') {
+                refundResult = await paypal.refundCapture(order.paymentReference, refundAmountFinal);
+                console.log('PayPal refund result:', refundResult);
+                if (refundResult.status === 'COMPLETED') {
+                    refundReference = refundResult.id;
+                    refundResult.success = true;
+                } else {
+                    const errorMsg = refundResult.message || refundResult.details?.[0]?.description || 'Refund failed';
+                    refundResult = { success: false, error: errorMsg };
+                }
+            } else if (order.paymentProvider === 'NETS') {
+                // NETS requires manual refund through merchant portal
+                // Mark as manually processed
+                refundResult = { success: true };
+                refundReference = 'MANUAL_' + Date.now();
+            } else {
+                req.flash('error', 'Refunds not supported for this payment method');
+                return res.redirect('/admin/refunds');
+            }
+            
+            if (!refundResult || !refundResult.success) {
+                req.flash('error', 'Refund failed: ' + (refundResult ? refundResult.error : 'Unknown error'));
+                return res.redirect('/admin/refunds');
+            }
+            
+            // Update order refund status
+            const newRefundedAmount = parseFloat(orderRefunded) + parseFloat(refundAmountFinal);
+            const newRefundStatus = newRefundedAmount >= orderTotal ? 'full' : 'partial';
+            
+            const updateOrderSql = `
+                UPDATE orders 
+                SET refundedAmount = ?, refundStatus = ?
+                WHERE orderId = ?
+            `;
+            
+            connection.query(updateOrderSql, [newRefundedAmount.toFixed(2), newRefundStatus, orderId], (updateErr) => {
+                if (updateErr) {
+                    console.error('Error updating order:', updateErr);
+                }
+            });
+            
+            // Record refund in refunds table
+            const insertRefundSql = `
+                INSERT INTO refunds 
+                (orderId, amount, reason, status, paymentProvider, refundReference, processedBy)
+                VALUES (?, ?, ?, 'completed', ?, ?, ?)
+            `;
+            
+            connection.query(insertRefundSql, [
+                orderId,
+                refundAmountFinal,
+                reason,
+                order.paymentProvider,
+                refundReference,
+                req.session.user.userId
+            ], (insertErr) => {
+                if (insertErr) {
+                    console.error('Error recording refund:', insertErr);
+                }
+            });
+            
+            // Restore inventory if requested
+            if (restoreInventory === 'on' && refundType === 'full') {
+                for (let item of orderItems) {
+                    if (item.productId) {
+                        const restoreSql = 'UPDATE products SET quantity = quantity + ? WHERE id = ?';
+                        connection.query(restoreSql, [item.quantity, item.productId], (restoreErr) => {
+                            if (restoreErr) {
+                                console.error('Error restoring inventory:', restoreErr);
+                            }
+                        });
+                    }
+                }
+            }
+            
+            // Get user email for notification
+            connection.query('SELECT email FROM users WHERE id = ?', [order.userId], async (emailErr, userResults) => {
+                if (!emailErr && userResults.length > 0) {
+                    const userEmail = userResults[0].email;
+                    // Send refund email (will implement email service next)
+                    try {
+                        await emailService.sendRefundNotification(userEmail, orderId, refundAmountFinal, reason);
+                    } catch (emailError) {
+                        console.error('Error sending refund email:', emailError);
+                    }
+                }
+            });
+            
+            req.flash('success', `Refund of $${refundAmountFinal.toFixed(2)} processed successfully`);
+            res.redirect('/admin/refunds');
+        });
+    } catch (error) {
+        console.error('Refund processing error:', error);
+        req.flash('error', 'An error occurred while processing the refund');
+        res.redirect('/admin/refunds');
+    }
+});
+
 // Admin view all support tickets
 app.get('/admin/support', checkAuthenticated, checkAdmin, (req, res) => {
     // Get all support tickets
@@ -588,6 +1725,247 @@ app.post('/admin/support/respond', checkAuthenticated, checkAdmin, (req, res) =>
 app.get('/logout', (req, res) => {
     req.session.destroy();
     res.redirect('/');
+});
+
+// ======= Payment Analytics Dashboard =======
+app.get('/admin/analytics', checkAuthenticated, checkAdmin, async (req, res) => {
+    const period = req.query.period || '30'; // Default to last 30 days
+    const daysAgo = parseInt(period);
+    
+    try {
+        // Get total revenue and order stats
+        const statsQuery = `
+            SELECT 
+                COUNT(*) as totalOrders,
+                COALESCE(SUM(total), 0) as totalRevenue,
+                COALESCE(AVG(total), 0) as avgOrderValue
+            FROM orders 
+            WHERE orderDate >= DATE_SUB(NOW(), INTERVAL ? DAY)
+        `;
+        
+        const stats = await new Promise((resolve, reject) => {
+            connection.query(statsQuery, [daysAgo], (err, results) => {
+                if (err) reject(err);
+                else {
+                    const result = results[0];
+                    // Convert to proper numeric types
+                    resolve({
+                        totalOrders: parseInt(result.totalOrders) || 0,
+                        totalRevenue: parseFloat(result.totalRevenue) || 0,
+                        avgOrderValue: parseFloat(result.avgOrderValue) || 0
+                    });
+                }
+            });
+        });
+        
+        // Calculate success rate (assuming all orders in DB are successful)
+        stats.successRate = 100; // Can be adjusted based on your tracking
+        
+        // Get daily revenue data for chart
+        const revenueQuery = `
+            SELECT 
+                DATE(orderDate) as date,
+                COALESCE(SUM(total), 0) as revenue
+            FROM orders
+            WHERE orderDate >= DATE_SUB(NOW(), INTERVAL ? DAY)
+            GROUP BY DATE(orderDate)
+            ORDER BY date ASC
+        `;
+        
+        const revenueByDay = await new Promise((resolve, reject) => {
+            connection.query(revenueQuery, [daysAgo], (err, results) => {
+                if (err) reject(err);
+                else resolve(results);
+            });
+        });
+        
+        // Format revenue data for chart
+        const revenueData = {
+            labels: revenueByDay.map(row => new Date(row.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })),
+            values: revenueByDay.map(row => parseFloat(row.revenue))
+        };
+        
+        // Get payment method breakdown
+        const paymentMethodQuery = `
+            SELECT 
+                paymentProvider as provider,
+                COUNT(*) as count,
+                COALESCE(SUM(total), 0) as totalAmount,
+                COALESCE(AVG(total), 0) as avgAmount,
+                100 as successRate
+            FROM orders
+            WHERE orderDate >= DATE_SUB(NOW(), INTERVAL ? DAY)
+            GROUP BY paymentProvider
+            ORDER BY totalAmount DESC
+        `;
+        
+        const paymentMethods = await new Promise((resolve, reject) => {
+            connection.query(paymentMethodQuery, [daysAgo], (err, results) => {
+                if (err) reject(err);
+                else resolve(results.map(row => ({
+                    ...row,
+                    totalAmount: parseFloat(row.totalAmount),
+                    avgAmount: parseFloat(row.avgAmount)
+                })));
+            });
+        });
+        
+        // Format payment method data for pie chart
+        const paymentMethodData = {
+            labels: paymentMethods.map(m => m.provider),
+            values: paymentMethods.map(m => m.count)
+        };
+        
+        // Get top customers by spending
+        const topCustomersQuery = `
+            SELECT 
+                u.username as name,
+                u.email,
+                COUNT(o.orderId) as orderCount,
+                COALESCE(SUM(o.total), 0) as totalSpent
+            FROM users u
+            JOIN orders o ON u.id = o.userId
+            WHERE o.orderDate >= DATE_SUB(NOW(), INTERVAL ? DAY)
+            GROUP BY u.id, u.username, u.email
+            ORDER BY totalSpent DESC
+            LIMIT 10
+        `;
+        
+        const topCustomers = await new Promise((resolve, reject) => {
+            connection.query(topCustomersQuery, [daysAgo], (err, results) => {
+                if (err) reject(err);
+                else resolve(results.map(row => ({
+                    ...row,
+                    totalSpent: parseFloat(row.totalSpent)
+                })));
+            });
+        });
+        
+        // Get popular discount codes
+        const discountCodesQuery = `
+            SELECT 
+                code,
+                type as discountType,
+                value as discountValue,
+                usedCount as timesUsed,
+                CASE 
+                    WHEN type = 'percentage' THEN NULL
+                    ELSE value * usedCount
+                END as totalSavings
+            FROM discount_codes
+            WHERE usedCount > 0
+            ORDER BY usedCount DESC
+            LIMIT 10
+        `;
+        
+        const discountCodes = await new Promise((resolve, reject) => {
+            connection.query(discountCodesQuery, [], (err, results) => {
+                if (err) reject(err);
+                else resolve(results);
+            });
+        });
+        
+        res.render('admin/analytics', {
+            user: req.session.user,
+            period: period,
+            stats: stats,
+            revenueData: revenueData,
+            paymentMethodData: paymentMethodData,
+            paymentMethods: paymentMethods,
+            topCustomers: topCustomers,
+            discountCodes: discountCodes,
+            messages: {
+                error: req.flash('error'),
+                success: req.flash('success')
+            }
+        });
+        
+    } catch (error) {
+        console.error('Error fetching analytics data:', error);
+        req.flash('error', 'Error loading analytics dashboard');
+        res.redirect('/admin/dashboard');
+    }
+});
+
+// ======= Discount Code Routes =======
+// Validate discount code
+app.post('/api/discount/validate', checkAuthenticated, (req, res) => {
+    const { code } = req.body;
+    const cart = req.session.cart || [];
+    
+    if (!code || code.trim() === '') {
+        return res.status(400).json({ success: false, error: 'Please enter a discount code' });
+    }
+    
+    if (cart.length === 0) {
+        return res.status(400).json({ success: false, error: 'Cart is empty' });
+    }
+    
+    // Calculate cart subtotal
+    let subtotal = 0;
+    for (let item of cart) {
+        subtotal += item.price * item.quantity;
+    }
+    
+    DiscountCode.validate(code.trim(), subtotal, (err, discount) => {
+        if (err) {
+            return res.status(400).json({ success: false, error: err.message });
+        }
+        
+        // Calculate discount amount
+        const discountAmount = DiscountCode.calculateDiscount(discount, subtotal);
+        const discountedSubtotal = subtotal - discountAmount;
+        const tax = discountedSubtotal * 0.1;
+        const total = discountedSubtotal + tax;
+        
+        // Store discount in session
+        req.session.appliedDiscount = {
+            id: discount.id,
+            code: discount.code,
+            type: discount.type,
+            value: discount.value,
+            amount: discountAmount
+        };
+        
+        res.json({
+            success: true,
+            discount: {
+                code: discount.code,
+                type: discount.type,
+                value: discount.value,
+                amount: discountAmount.toFixed(2)
+            },
+            totals: {
+                subtotal: subtotal.toFixed(2),
+                discount: discountAmount.toFixed(2),
+                tax: tax.toFixed(2),
+                total: total.toFixed(2)
+            }
+        });
+    });
+});
+
+// Remove discount code
+app.post('/api/discount/remove', checkAuthenticated, (req, res) => {
+    delete req.session.appliedDiscount;
+    
+    const cart = req.session.cart || [];
+    let subtotal = 0;
+    for (let item of cart) {
+        subtotal += item.price * item.quantity;
+    }
+    const tax = subtotal * 0.1;
+    const total = subtotal + tax;
+    
+    res.json({
+        success: true,
+        totals: {
+            subtotal: subtotal.toFixed(2),
+            discount: '0.00',
+            tax: tax.toFixed(2),
+            total: total.toFixed(2)
+        }
+    });
 });
 
 app.get('/product/:id', checkAuthenticated, (req, res) => {
@@ -695,27 +2073,609 @@ app.get('/deleteProduct/:id', checkAuthenticated, checkAdmin, (req, res) => {
     });
 });
 
-// ======= Checkout route =======
-app.post('/checkout', checkAuthenticated, (req, res) => {
-    const cart = req.session.cart || [];
+// ======= NETS Payment Routes =======
+// Generate NETS QR Code
+app.post('/generateNETSQR', checkAuthenticated, netsQr.generateQrCode);
 
+// ======= PayPal Payment Routes =======
+// PayPal: Create Order
+app.post('/api/paypal/create-order', checkAuthenticated, async (req, res) => {
+  try {
+    const { amount } = req.body;
+    const order = await paypal.createOrder(amount);
+    if (order && order.id) {
+      res.json({ id: order.id });
+    } else {
+      res.status(500).json({ error: 'Failed to create PayPal order', details: order });
+    }
+  } catch (err) {
+    console.error('PayPal create order error:', err);
+    res.status(500).json({ error: 'Failed to create PayPal order', message: err.message });
+  }
+});
+
+// PayPal: Capture Order
+app.post('/api/paypal/capture-order', checkAuthenticated, async (req, res) => {
+  try {
+    const { orderID } = req.body;
+    const capture = await paypal.captureOrder(orderID);
+    console.log('PayPal captureOrder response:', capture);
+
+    if (capture.status === "COMPLETED") {
+      // Process the order after successful payment
+      const cart = req.session.cart || [];
+      if (cart.length === 0) {
+        return res.status(400).json({ error: 'Cart is empty' });
+      }
+
+      // Calculate totals with discount
+      let subtotal = 0;
+      for (let item of cart) {
+        subtotal += item.price * item.quantity;
+      }
+      
+      const appliedDiscount = req.session.appliedDiscount || null;
+      let discountAmount = 0;
+      if (appliedDiscount) {
+        discountAmount = appliedDiscount.amount;
+      }
+      
+      const taxableAmount = subtotal - discountAmount;
+      const tax = taxableAmount * 0.1;
+      const total = taxableAmount + tax;
+
+      // Check wallet balance and calculate wallet usage
+      Wallet.getBalance(req.session.user.userId, async (walletErr, walletBalance) => {
+        if (walletErr) {
+          console.error('Error getting wallet balance:', walletErr);
+          walletBalance = 0;
+        }
+        
+        const walletUsage = Math.min(walletBalance, total);
+
+      // Use a pooled connection and run a transaction
+      connection.getConnection((getErr, conn) => {
+        if (getErr) {
+          console.error('Could not get DB connection from pool:', getErr);
+          return res.status(500).json({ error: 'Database error' });
+        }
+
+        conn.beginTransaction((txErr) => {
+          if (txErr) {
+            console.error('Could not start transaction:', txErr);
+            conn.release();
+            return res.status(500).json({ error: 'Transaction error' });
+          }
+
+          // Process items sequentially
+          let idx = 0;
+          const failures = [];
+
+          function processNext() {
+            if (idx >= cart.length) {
+              // All updates attempted
+              if (failures.length > 0) {
+                // rollback
+                return conn.rollback(() => {
+                  conn.release();
+                  return res.status(400).json({ error: failures.join('; ') });
+                });
+              }
+
+              // commit
+              return conn.commit((commitErr) => {
+                if (commitErr) {
+                  console.error('Commit error:', commitErr);
+                  return conn.rollback(() => {
+                    conn.release();
+                    return res.status(500).json({ error: 'Server error during order processing' });
+                  });
+                }
+
+                // Extract the actual capture ID from PayPal response
+                const captureId = capture.purchase_units?.[0]?.payments?.captures?.[0]?.id || capture.id || orderID;
+                
+                // Store order details and clear cart
+                const orderId = 'ORD-' + Date.now();
+                req.session.lastOrder = {
+                  items: cart,
+                  subtotal: taxableAmount,
+                  discount: discountAmount,
+                  discountCode: appliedDiscount ? appliedDiscount.code : null,
+                  tax: tax,
+                  total: total,
+                  orderDate: new Date(),
+                  orderId: orderId,
+                  paymentMethod: 'PayPal',
+                  txnRef: captureId
+                };
+                
+                // Increment discount usage if applicable
+                if (appliedDiscount && appliedDiscount.id) {
+                  DiscountCode.incrementUsage(appliedDiscount.id, (discErr) => {
+                    if (discErr) console.error('Error incrementing discount usage:', discErr);
+                  });
+                }
+                
+                // Save order to database
+                const orderSql = 'INSERT INTO orders (orderId, userId, subtotal, tax, total, orderDate, paymentProvider, paymentReference) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+                conn.query(orderSql, [orderId, req.session.user.userId, taxableAmount, tax, total, new Date(), 'PayPal', captureId], (orderErr) => {
+                  if (orderErr) {
+                    console.error('Error saving order:', orderErr);
+                  } else {
+                    // Save order items
+                    const itemsSql = 'INSERT INTO order_items (orderId, productId, productName, quantity, price) VALUES ?';
+                    const itemsValues = cart.map(item => [orderId, item.id, item.productName, item.quantity, item.price]);
+                    conn.query(itemsSql, [itemsValues], (itemsErr) => {
+                      if (itemsErr) {
+                        console.error('Error saving order items:', itemsErr);
+                      }
+                    });
+                  }
+                });
+                
+                // keep a per-session history of orders
+                if (!req.session.orders) req.session.orders = [];
+                req.session.orders.push(req.session.lastOrder);
+                req.session.cart = [];
+                delete req.session.appliedDiscount; // Clear discount
+                conn.release();
+                
+                // Send email receipt
+                const userEmail = req.session.user.email;
+                emailService.sendEReceipt(userEmail, orderId, cart, taxableAmount, tax, total)
+                  .then(result => {
+                    if (result.success) {
+                      console.log('Receipt sent successfully to:', userEmail);
+                    } else {
+                      console.error('Failed to send receipt:', result.message);
+                    }
+                  })
+                  .catch(error => {
+                    console.error('Error sending receipt:', error);
+                  });
+                
+                res.json({ 
+                  success: true,
+                  status: 'COMPLETED',
+                  orderId: orderId,
+                  redirectUrl: '/paypal/success?orderId=' + orderId,
+                  message: 'Payment successful! Your order has been placed.'
+                });
+              });
+            }
+
+            const item = cart[idx];
+            // safe update: only decrement if enough stock remains
+            const sql = 'UPDATE products SET quantity = quantity - ? WHERE id = ? AND quantity >= ?';
+            conn.query(sql, [item.quantity, item.id, item.quantity], (err, result) => {
+              if (err) {
+                console.error('Error updating product stock:', err);
+                failures.push('Server error updating stock');
+                idx++;
+                return processNext();
+              }
+
+              if (result.affectedRows === 0) {
+                // fetch current quantity and product name to provide helpful message
+                conn.query('SELECT productName, quantity FROM products WHERE id = ?', [item.id], (qErr, rows) => {
+                  if (qErr) {
+                    console.error('Error fetching product info:', qErr);
+                    failures.push(`Insufficient stock for an item (could not read availability)`);
+                  } else if (rows.length > 0) {
+                    const row = rows[0];
+                    failures.push(`${row.productName} has only ${row.quantity} available`);
+                  } else {
+                    failures.push('An item in your cart is no longer available');
+                  }
+                  idx++;
+                  processNext();
+                });
+              } else {
+                idx++;
+                processNext();
+              }
+            });
+          }
+
+          processNext();
+        });
+      });
+      }); // Close Wallet.getBalance callback
+    } else {
+      res.status(400).json({ 
+        error: 'Payment not completed', 
+        redirectUrl: '/paypal/fail',
+        details: capture 
+      });
+    }
+  } catch (err) {
+    console.error('PayPal capture order error:', err);
+    res.status(500).json({ 
+      error: 'Failed to capture PayPal order', 
+      redirectUrl: '/paypal/fail',
+      message: err.message 
+    });
+  }
+});
+
+// ======= Stripe Payment Routes =======
+// Stripe: Create Payment Intent
+app.post('/api/stripe/create-payment-intent', checkAuthenticated, async (req, res) => {
+  try {
+    const { amount } = req.body;
+    const result = await stripeService.createPaymentIntent(amount);
+    
+    if (result.success) {
+      res.json({
+        success: true,
+        clientSecret: result.clientSecret,
+        id: result.id
+      });
+    } else {
+      res.status(500).json({
+        success: false,
+        error: 'Failed to create payment intent',
+        details: result.error
+      });
+    }
+  } catch (err) {
+    console.error('Stripe create payment intent error:', err);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to create payment intent',
+      message: err.message
+    });
+  }
+});
+
+// Stripe: Confirm Payment (after successful payment on client side)
+app.post('/api/stripe/confirm-payment', checkAuthenticated, async (req, res) => {
+  try {
+    const { paymentIntentId } = req.body;
+    const result = await stripeService.retrievePaymentIntent(paymentIntentId);
+    
+    if (!result.success) {
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to retrieve payment intent',
+        details: result.error
+      });
+    }
+    
+    const paymentIntent = result.paymentIntent;
+    console.log('Stripe Payment Intent status:', paymentIntent.status);
+    
+    if (paymentIntent.status === 'succeeded') {
+      // Check if this is a gift card purchase
+      if (paymentIntent.metadata && paymentIntent.metadata.purchaseType === 'giftcard') {
+        if (!req.session.giftCardPurchase) {
+          return res.json({ success: false, error: 'No gift card purchase in progress' });
+        }
+        
+        GiftCardController.finalizeGiftCardPurchase(req, res, 'stripe', paymentIntentId, true);
+        return;
+      }
+      
+      // Check if this is a wallet topup
+      if (paymentIntent.metadata && paymentIntent.metadata.type === 'wallet_topup') {
+        const amount = paymentIntent.amount / 100; // Convert from cents
+        
+        Wallet.deposit(
+          req.session.user.userId,
+          amount,
+          'Wallet top-up via Stripe',
+          paymentIntentId,
+          (err, newBalance) => {
+            if (err) {
+              console.error('Error adding wallet funds:', err);
+              return res.json({ success: false, error: 'Failed to add funds' });
+            }
+            return res.json({ 
+              success: true, 
+              redirectUrl: `/wallet/topup/success?amount=${amount.toFixed(2)}`
+            });
+          }
+        );
+        return;
+      }
+      
+      // Process regular order after successful payment
+      const cart = req.session.cart || [];
+      if (cart.length === 0) {
+        return res.status(400).json({ error: 'Cart is empty' });
+      }
+
+      // Calculate totals with discount
+      let subtotal = 0;
+      for (let item of cart) {
+        subtotal += item.price * item.quantity;
+      }
+      
+      const appliedDiscount = req.session.appliedDiscount || null;
+      let discountAmount = 0;
+      if (appliedDiscount) {
+        discountAmount = appliedDiscount.amount;
+      }
+      
+      const taxableAmount = subtotal - discountAmount;
+      const tax = taxableAmount * 0.1;
+      const total = taxableAmount + tax;
+
+      // Use a pooled connection and run a transaction
+      connection.getConnection((getErr, conn) => {
+        if (getErr) {
+          console.error('Could not get DB connection from pool:', getErr);
+          return res.status(500).json({ error: 'Database error' });
+        }
+
+        conn.beginTransaction((txErr) => {
+          if (txErr) {
+            console.error('Could not start transaction:', txErr);
+            conn.release();
+            return res.status(500).json({ error: 'Transaction error' });
+          }
+
+          // Process items sequentially
+          let idx = 0;
+          const failures = [];
+
+          function processNext() {
+            if (idx >= cart.length) {
+              // All updates attempted
+              if (failures.length > 0) {
+                // rollback
+                return conn.rollback(() => {
+                  conn.release();
+                  return res.status(400).json({ error: failures.join('; ') });
+                });
+              }
+
+              // commit
+              return conn.commit((commitErr) => {
+                if (commitErr) {
+                  console.error('Commit error:', commitErr);
+                  return conn.rollback(() => {
+                    conn.release();
+                    return res.status(500).json({ error: 'Server error during order processing' });
+                  });
+                }
+
+                // Store order details and clear cart
+                const orderId = 'ORD-' + Date.now();
+                req.session.lastOrder = {
+                  items: cart,
+                  subtotal: taxableAmount,
+                  discount: discountAmount,
+                  discountCode: appliedDiscount ? appliedDiscount.code : null,
+                  tax: tax,
+                  total: total,
+                  orderDate: new Date(),
+                  orderId: orderId,
+                  paymentMethod: 'Stripe',
+                  txnRef: paymentIntent.id
+                };
+                
+                // Increment discount usage if applicable
+                if (appliedDiscount && appliedDiscount.id) {
+                  DiscountCode.incrementUsage(appliedDiscount.id, (discErr) => {
+                    if (discErr) console.error('Error incrementing discount usage:', discErr);
+                  });
+                }
+                
+                // Save order to database
+                const orderSql = 'INSERT INTO orders (orderId, userId, subtotal, tax, total, orderDate, paymentProvider, paymentReference) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+                conn.query(orderSql, [orderId, req.session.user.userId, taxableAmount, tax, total, new Date(), 'Stripe', paymentIntentId], (orderErr) => {
+                  if (orderErr) {
+                    console.error('Error saving order:', orderErr);
+                  } else {
+                    // Save order items
+                    const itemsSql = 'INSERT INTO order_items (orderId, productId, productName, quantity, price) VALUES ?';
+                    const itemsValues = cart.map(item => [orderId, item.id, item.productName, item.quantity, item.price]);
+                    conn.query(itemsSql, [itemsValues], (itemsErr) => {
+                      if (itemsErr) {
+                        console.error('Error saving order items:', itemsErr);
+                      }
+                    });
+                  }
+                });
+                
+                // keep a per-session history of orders
+                if (!req.session.orders) req.session.orders = [];
+                req.session.orders.push(req.session.lastOrder);
+                req.session.cart = [];
+                delete req.session.appliedDiscount; // Clear discount
+                conn.release();
+                
+                // Send email receipt
+                const userEmail = req.session.user.email;
+                emailService.sendEReceipt(userEmail, orderId, cart, taxableAmount, tax, total)
+                  .then(result => {
+                    if (result.success) {
+                      console.log('Receipt sent successfully to:', userEmail);
+                    } else {
+                      console.error('Failed to send receipt:', result.message);
+                    }
+                  })
+                  .catch(error => {
+                    console.error('Error sending receipt:', error);
+                  });
+                
+                res.json({ 
+                  success: true,
+                  status: 'succeeded',
+                  orderId: orderId,
+                  redirectUrl: '/payment/success?orderId=' + orderId + '&method=Stripe',
+                  message: 'Payment successful! Your order has been placed.'
+                });
+              });
+            }
+
+            const item = cart[idx];
+            // safe update: only decrement if enough stock remains
+            const sql = 'UPDATE products SET quantity = quantity - ? WHERE id = ? AND quantity >= ?';
+            conn.query(sql, [item.quantity, item.id, item.quantity], (err, result) => {
+              if (err) {
+                console.error('Error updating product stock:', err);
+                failures.push('Server error updating stock');
+                idx++;
+                return processNext();
+              }
+
+              if (result.affectedRows === 0) {
+                // fetch current quantity and product name to provide helpful message
+                conn.query('SELECT productName, quantity FROM products WHERE id = ?', [item.id], (qErr, rows) => {
+                  if (qErr) {
+                    console.error('Error fetching product info:', qErr);
+                    failures.push(`Insufficient stock for an item (could not read availability)`);
+                  } else if (rows.length > 0) {
+                    const row = rows[0];
+                    failures.push(`${row.productName} has only ${row.quantity} available`);
+                  } else {
+                    failures.push('An item in your cart is no longer available');
+                  }
+                  idx++;
+                  processNext();
+                });
+              } else {
+                idx++;
+                processNext();
+              }
+            });
+          }
+
+          processNext();
+        });
+      });
+    } else {
+      res.status(400).json({ 
+        success: false,
+        error: 'Payment not completed', 
+        redirectUrl: '/payment/fail?method=Stripe',
+        status: paymentIntent.status 
+      });
+    }
+  } catch (err) {
+    console.error('Stripe confirm payment error:', err);
+    res.status(500).json({ 
+      success: false,
+      error: 'Failed to confirm payment', 
+      redirectUrl: '/payment/fail?method=Stripe',
+      message: err.message 
+    });
+  }
+});
+
+// Stripe Checkout Page
+app.get('/stripe/checkout', checkAuthenticated, (req, res) => {
+  const clientSecret = req.query.clientSecret;
+  const amount = req.query.amount;
+  
+  if (!clientSecret || !amount) {
+    req.flash('error', 'Missing payment information');
+    return res.redirect('/cart');
+  }
+  
+  res.render('stripeCheckout', {
+    clientSecret,
+    amount,
+    user: req.session.user
+  });
+});
+
+// Unified Payment Success Page (for all payment methods)
+app.get('/payment/success', checkAuthenticated, (req, res) => {
+  const orderId = req.query.orderId || 'N/A';
+  const paymentMethod = req.query.method || 'Payment';
+  res.render('netsTxnSuccessStatus', {
+    message: 'Payment Successful! Your order has been placed.',
+    orderId: orderId,
+    paymentMethod: paymentMethod,
+    user: req.session.user
+  });
+});
+
+// Unified Payment Failure Page (for all payment methods)
+app.get('/payment/fail', checkAuthenticated, (req, res) => {
+  const error = req.query.error || '';
+  const paymentMethod = req.query.method || 'Payment';
+  res.render('netsTxnFailStatus', {
+    message: 'Unfortunately, your payment could not be processed.',
+    error: error,
+    paymentMethod: paymentMethod,
+    user: req.session.user
+  });
+});
+
+// PayPal Success Page (redirect to unified)
+app.get('/paypal/success', checkAuthenticated, (req, res) => {
+  const orderId = req.query.orderId || 'N/A';
+  res.redirect('/payment/success?orderId=' + orderId + '&method=PayPal');
+});
+
+// PayPal Failure Page (redirect to unified)
+app.get('/paypal/fail', checkAuthenticated, (req, res) => {
+  const error = req.query.error || '';
+  res.redirect('/payment/fail?error=' + encodeURIComponent(error) + '&method=PayPal');
+});
+
+// NETS Payment Success
+app.get("/nets-qr/success", checkAuthenticated, (req, res) => {
+    const txnRetrievalRef = req.query.txn_retrieval_ref;
+    
+    // Check if this is a gift card purchase
+    if (req.session.giftCardPurchase && req.session.giftCardNetsRef === txnRetrievalRef) {
+        GiftCardController.finalizeGiftCardPurchase(req, res, 'nets', txnRetrievalRef);
+        return;
+    }
+    
+    // Check if this is a wallet topup
+    if (req.session.walletTopup && req.session.walletTopup.txnRef === txnRetrievalRef) {
+        const amount = req.session.walletTopup.amount;
+        
+        Wallet.deposit(
+            req.session.user.userId,
+            amount,
+            'Wallet top-up via NETS',
+            txnRetrievalRef,
+            (err, newBalance) => {
+                if (err) {
+                    console.error('Error adding wallet funds:', err);
+                    req.flash('error', 'Failed to add funds');
+                    return res.redirect('/wallet/topup');
+                }
+                
+                delete req.session.walletTopup;
+                return res.redirect(`/wallet/topup/success?amount=${amount.toFixed(2)}`);
+            }
+        );
+        return;
+    }
+    
+    // Process regular order after successful payment
+    const cart = req.session.cart || [];
     if (cart.length === 0) {
         req.flash('error', 'Your cart is empty');
         return res.redirect('/cart');
     }
 
-    // Calculate totals
+    // Calculate totals with discount
     let subtotal = 0;
     for (let item of cart) {
         subtotal += item.price * item.quantity;
     }
-    const tax = subtotal * 0.1;
-    const total = subtotal + tax;
+    
+    const appliedDiscount = req.session.appliedDiscount || null;
+    let discountAmount = 0;
+    if (appliedDiscount) {
+        discountAmount = appliedDiscount.amount;
+    }
+    
+    const discountedSubtotal = subtotal - discountAmount;
+    const tax = discountedSubtotal * 0.1;
+    const total = discountedSubtotal + tax;
 
-    // Whether customer requested an e-receipt
-    const wantsReceipt = !!(req.body && (req.body.sendReceipt === '1' || req.body.sendReceipt === 'on' || req.body.sendReceipt === 'true'));
-
-    // Use a pooled connection and run a transaction on that connection
+    // Use a pooled connection and run a transaction
     connection.getConnection((getErr, conn) => {
         if (getErr) {
             console.error('Could not get DB connection from pool:', getErr);
@@ -731,7 +2691,7 @@ app.post('/checkout', checkAuthenticated, (req, res) => {
                 return res.redirect('/cart');
             }
 
-            // Process items sequentially to avoid race conditions
+            // Process items sequentially
             let idx = 0;
             const failures = [];
 
@@ -762,16 +2722,26 @@ app.post('/checkout', checkAuthenticated, (req, res) => {
                         const orderId = 'ORD-' + Date.now();
                         req.session.lastOrder = {
                             items: cart,
-                            subtotal: subtotal,
+                            subtotal: discountedSubtotal,
                             tax: tax,
                             total: total,
                             orderDate: new Date(),
-                            orderId: orderId
+                            orderId: orderId,
+                            paymentMethod: 'NETS',
+                            txnRef: txnRetrievalRef
                         };
                         
+                        // Increment discount usage if applicable
+                        if (appliedDiscount && appliedDiscount.id) {
+                            const DiscountCode = require('./models/DiscountCode');
+                            DiscountCode.incrementUsage(appliedDiscount.id, (discErr) => {
+                                if (discErr) console.error('Error incrementing discount usage:', discErr);
+                            });
+                        }
+                        
                         // Save order to database
-                        const orderSql = 'INSERT INTO orders (orderId, userId, subtotal, tax, total, orderDate) VALUES (?, ?, ?, ?, ?, ?)';
-                        conn.query(orderSql, [orderId, req.session.user.userId, subtotal, tax, total, new Date()], (orderErr) => {
+                        const orderSql = 'INSERT INTO orders (orderId, userId, subtotal, tax, total, orderDate, paymentProvider, paymentReference) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+                        conn.query(orderSql, [orderId, req.session.user.userId, discountedSubtotal, tax, total, new Date(), 'NETS', txnRetrievalRef], (orderErr) => {
                             if (orderErr) {
                                 console.error('Error saving order:', orderErr);
                             } else {
@@ -790,27 +2760,24 @@ app.post('/checkout', checkAuthenticated, (req, res) => {
                         if (!req.session.orders) req.session.orders = [];
                         req.session.orders.push(req.session.lastOrder);
                         req.session.cart = [];
+                        req.session.appliedDiscount = null;
                         conn.release();
                         
-                        // Send e-receipt to customer email only if they requested it
-                        if (wantsReceipt && req.session.user && req.session.user.email) {
-                            emailService.sendEReceipt(
-                                req.session.user.email,
-                                req.session.lastOrder.orderId,
-                                cart,
-                                subtotal,
-                                tax,
-                                total
-                            ).then(result => {
+                        // Send email receipt
+                        const userEmail = req.session.user.email;
+                        emailService.sendEReceipt(userEmail, orderId, cart, discountedSubtotal, tax, total)
+                            .then(result => {
                                 if (result.success) {
-                                    console.log('E-receipt sent successfully');
+                                    console.log('Receipt sent successfully to:', userEmail);
                                 } else {
-                                    console.warn('E-receipt sending failed:', result.message);
+                                    console.error('Failed to send receipt:', result.message);
                                 }
-                            }).catch(err => console.warn('E-receipt error:', err));
-                        }
+                            })
+                            .catch(error => {
+                                console.error('Error sending receipt:', error);
+                            });
                         
-                        return res.redirect('/order-confirmation');
+                        res.redirect('/payment/success?orderId=' + orderId + '&method=NETS');
                     });
                 }
 
@@ -852,17 +2819,92 @@ app.post('/checkout', checkAuthenticated, (req, res) => {
     });
 });
 
-app.get('/order-confirmation', checkAuthenticated, (req, res) => {
-    const order = req.session.lastOrder;
+// NETS Payment Failure
+app.get("/nets-qr/fail", checkAuthenticated, (req, res) => {
+    const error = req.query.error || '';
     
-    if (!order) {
-        req.flash('error', 'No order found');
-        return res.redirect('/shop');
+    // Check if this is a gift card purchase
+    if (req.session.giftCardPurchase) {
+        delete req.session.giftCardPurchase;
+        delete req.session.giftCardNetsRef;
+        req.flash('error', 'Payment failed. Please try again.');
+        return res.redirect('/giftcards/payment');
     }
-
-    res.render('orders/confirmation', { order, user: req.session.user });
+    
+    res.redirect('/payment/fail?error=' + encodeURIComponent(error) + '&method=NETS');
 });
 
+// SSE endpoint for payment status polling
+app.get('/sse/payment-status/:txnRetrievalRef', checkAuthenticated, async (req, res) => {
+    res.set({
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive'
+    });
+
+    const txnRetrievalRef = req.params.txnRetrievalRef;
+    let pollCount = 0;
+    const maxPolls = 60; // 5 minutes if polling every 5s
+    let frontendTimeoutStatus = 0;
+
+    const interval = setInterval(async () => {
+        pollCount++;
+
+        try {
+            // Call the NETS query API
+            const response = await axios.post(
+                'https://sandbox.nets.openapipaas.com/api/v1/common/payments/nets-qr/query',
+                { txn_retrieval_ref: txnRetrievalRef, frontend_timeout_status: frontendTimeoutStatus },
+                {
+                    headers: {
+                        'api-key': process.env.NETS_API_KEY,
+                        'project-id': process.env.NETS_PROJECT_ID,
+                        'Content-Type': 'application/json'
+                    }
+                }
+            );
+
+            console.log("Polling response:", response.data);
+            // Send the full response to the frontend
+            res.write(`data: ${JSON.stringify(response.data)}\n\n`);
+        
+            const resData = response.data.result.data;
+
+            // Decide when to end polling and close the connection
+            //Check if payment is successful
+            if (resData.response_code == "00" && resData.txn_status === 1) {
+                // Payment success: send a success message
+                res.write(`data: ${JSON.stringify({ success: true })}\n\n`);
+                clearInterval(interval);
+                res.end();
+            } else if (frontendTimeoutStatus == 1 && resData && (resData.response_code !== "00" || resData.txn_status === 2)) {
+                // Payment failure: send a fail message
+                res.write(`data: ${JSON.stringify({ fail: true, ...resData })}\n\n`);
+                clearInterval(interval);
+                res.end();
+            }
+
+        } catch (err) {
+            clearInterval(interval);
+            res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
+            res.end();
+        }
+
+        // Timeout
+        if (pollCount >= maxPolls) {
+            clearInterval(interval);
+            frontendTimeoutStatus = 1;
+            res.write(`data: ${JSON.stringify({ fail: true, error: "Timeout" })}\n\n`);
+            res.end();
+        }
+    }, 5000);
+
+    req.on('close', () => {
+        clearInterval(interval);
+    });
+});
+
+// ======= Checkout route =======
 // Test email route - sends a test e-receipt to provided 'to' query or to logged-in user's email
 app.get('/test-email', checkAuthenticated, async (req, res) => {
     const to = req.query.to || (req.session.user && req.session.user.email);
@@ -950,7 +2992,10 @@ app.get('/orders', checkAuthenticated, (req, res) => {
             }
         });
         
-        const orders = Object.values(ordersMap);
+        // Convert to array and sort by date (most recent first)
+        const orders = Object.values(ordersMap).sort((a, b) => 
+            new Date(b.orderDate) - new Date(a.orderDate)
+        );
         res.render('orders/history', { orders, user: req.session.user });
     });
 });
